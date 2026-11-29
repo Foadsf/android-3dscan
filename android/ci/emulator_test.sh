@@ -62,8 +62,22 @@ check "$OUT/report_pr$API.json" 'd["action"] == "probe" and "cameras" in d["devi
 if [ "$API" -ge 24 ]; then
   run_action scan "sc$API" --ei duration_ms 3000 --ei width 640 --ei height 480 --ei fps 15
   check "$OUT/report_sc$API.json" 'd["action"] == "scan" and d["frames"] > 0 and d["sensor_events"] >= 0'
-  adb pull "$DIR/scan_sc$API.mcap" "$OUT/scan_sc$API.mcap" || app_cat "scan_sc$API.mcap" > "$OUT/scan_sc$API.mcap"
-  ls -l "$OUT/scan_sc$API.mcap"
+  # The report names the capture's path. On recent images the shell user may not read Android/data, so fall back
+  # to run-as (the debuggable app's own uid can read its external files dir), then to the internal files dir.
+  MCAP=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("mcap", ""))' "$OUT/report_sc$API.json")
+  [ -n "$MCAP" ] || MCAP="$DIR/scan_sc$API.mcap"
+  F="$OUT/scan_sc$API.mcap"
+  if ! adb pull "$MCAP" "$F"; then
+    echo "adb pull $MCAP failed; trying run-as"
+    adb exec-out run-as "$PKG" cat "$MCAP" > "$F" || true
+    if [ ! -s "$F" ]; then adb exec-out run-as "$PKG" cat "files/scan_sc$API.mcap" > "$F" || true; fi
+  fi
+  if [ ! -s "$F" ]; then
+    echo "could not read the capture $MCAP"; adb shell ls -l "$(dirname "$MCAP")" || true
+    adb shell run-as "$PKG" ls -l files || true
+    exit 1
+  fi
+  ls -l "$F"
   scan3d inspect "$OUT/scan_sc$API.mcap"
 else
   echo "scan skipped on API $API (< 24)"
