@@ -1,0 +1,265 @@
+"""Behaviour model of the android-3dscan app on the sim3d digital twin (entry point ``sim3d.twin.apps``).
+
+Same intents, file names and report fields as android/app (ScanActivity):
+
+    am start -n io.github.foadsf.scan3d/.ScanActivity --es action scan --es run_id R [--ei duration_ms 6000] \
+        [--ei width 320 --ei height 240] [--ei fps 30] [--ei orbit_ms 20000] [--es camera 0] [--ei t_d_us 3000] \
+        [--ei seed 7]
+
+Defaults match the app except the size: the app records 1280x720, the twin renders 320x240 by default because
+its CPU ray tracer costs ~3 s per frame at that size (see docs/SPEC_DEVIATIONS.md).
+
+writes ``files/scan_<run>.mcap`` and ``files/report_<run>.json`` (schema scan3d.report/1). The frames and IMU
+come from sim3d's physics: a handheld helical orbit with tremor, a rolling-shutter ray-traced camera, CMOS
+noise and an IMU with bias, noise, misalignment and quantisation. Like the SM-N950F, the frame headers carry
+no intrinsics (no LENS_INTRINSIC_CALIBRATION); reconstruction gets them from a rig profile.
+
+Ground truth goes to ``/data/local/tmp/sim3d_gt/<run>/gt.npz`` (outside the app's files, so the capture
+contract stays blind). An injected camera-IMU offset ``t_d`` makes the reported SENSOR_TIMESTAMP early:
+true start-of-exposure = t_sensor + t_d.
+"""
+from __future__ import annotations
+
+import io
+import json
+import posixpath
+import time
+from typing import Any
+
+import numpy as np
+
+from . import PACKAGE, __version__
+from .capture import (FLAG_AE_LOCKED, FLAG_AF_LOCKED, TS_REALTIME, TYPE_ACCELEROMETER, TYPE_GYROSCOPE_UNCALIBRATED,
+                      CaptureWriter, FrameHeader, SensorEvent)
+
+try:  # sim3d is only present where the twin runs; importing this module elsewhere must still work
+    from sim3d.twin.device import Intent, VirtualApp
+except ImportError:  # pragma: no cover
+    VirtualApp = object  # type: ignore[assignment,misc]
+    Intent = Any  # type: ignore[assignment,misc]
+
+GT_ROOT = "/data/local/tmp/sim3d_gt"
+F_1440 = 1136.5  # twin wide-camera focal length at 1440 px width (sim3d calibration, docs/TWIN.md)
+# Android device frame <- camera frame for a back camera with SENSOR_ORIENTATION 90 (columns: camera x, y, z).
+R_DC_BACK_90 = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+
+
+def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        return min(max(int(v), lo), hi)
+    except (TypeError, ValueError):
+        return default
+
+
+def scan_params(ex: dict[str, Any]) -> dict[str, Any]:
+    w = _clamp(ex.get("width"), 64, 1440, 320) // 2 * 2
+    h = _clamp(ex.get("height"), 48, 1080, 240) // 2 * 2
+    return {"duration_s": _clamp(ex.get("duration_ms"), 1000, 30000, 6000) / 1000.0, "width": w, "height": h,
+            "fps": _clamp(ex.get("fps"), 2, 30, 30), "camera": str(ex.get("camera", "0")),
+            # period of one full orbit: a handheld scan circles the object in ~20 s, the scan covers part of it
+            "orbit_s": _clamp(ex.get("orbit_ms"), 2000, 120000, 20000) / 1000.0,
+            "t_d_s": _clamp(ex.get("t_d_us"), -20000, 20000, 3000) * 1e-6, "seed": _clamp(ex.get("seed"), 0, 2**31, 7),
+            "scene": str(ex.get("scene", "calibration_stage")), "rolling_shutter_s": 0.024, "exposure_s": 0.004,
+            "imu_rate_hz": 400.0}
+
+
+def build_sim(p: dict[str, Any]):
+    """sim3d experiment, trajectory, scene and renderer for one scan."""
+    from sim3d.config import (CameraSpec, ExperimentConfig, FaultConfig, ImuSpec, RigConfig, SceneConfig,
+                              TrajectoryConfig)
+    from sim3d.renderers.tier1_cpu_raycaster import Tier1CpuRaycaster
+    from sim3d.scene import build_scene
+    from sim3d.trajectory import build_trajectory
+
+    f = F_1440 * p["width"] / 1440.0
+    cam = CameraSpec("cam0", p["width"], p["height"], f, f, p["width"] / 2.0, p["height"] / 2.0,
+                     distortion_model="PINHOLE", fps=float(p["fps"]), rolling_shutter_s=p["rolling_shutter_s"],
+                     exposure_s=p["exposure_s"])
+    cfg = ExperimentConfig(
+        name="scan3d_twin", backend="tier1_cpu", master_seed=p["seed"],
+        rig=RigConfig(name="sm-n950f-wide", cameras=(cam,), imu=ImuSpec(rate_hz=p["imu_rate_hz"])),
+        trajectory=TrajectoryConfig(pattern="helical_orbit", duration_s=max(p["orbit_s"], p["duration_s"] + 0.6),
+                                    radius_m=0.40,
+                                    z_min_m=0.18, z_max_m=0.28, target_xyz=(0.0, 0.0, 0.06), n_knots=12,
+                                    tremor_pos_amp_m=0.0008, tremor_rot_amp_rad=0.0018),
+        scene=SceneConfig(preset=p["scene"], n_landmarks=300),
+        faults=FaultConfig(rolling_shutter_scale=1.0, cmos_noise_enabled=True, imu_noise_enabled=True))
+    traj = build_trajectory(cfg.trajectory, tremor=cfg.tremor, master_seed=cfg.master_seed)
+    mesh, landmarks, _rgb = build_scene(cfg.scene, cfg.master_seed)
+    return cfg, cam, traj, mesh, Tier1CpuRaycaster(cfg, mesh, landmarks, traj)
+
+
+def device_json(app: Any, p: dict[str, Any]) -> dict[str, Any]:
+    tmpl_path = app.device.profile.root / "probe_template.json"
+    tmpl = json.loads(tmpl_path.read_text(encoding="utf-8")) if tmpl_path.is_file() else {}
+    dev = tmpl.get("device", {})
+    chars = next((e.get("characteristics", {}) for e in tmpl.get("cameras", {}).get("entries", [])
+                  if e.get("id") == p["camera"]), {})
+    if not isinstance(chars, dict):
+        chars = {}
+    return {"schema": "scan3d.device/1", "manufacturer": dev.get("manufacturer"), "model": dev.get("model"),
+            "sdk_int": dev.get("sdk_int"), "abis": dev.get("abis", []),
+            "cameras": {p["camera"]: {
+                "facing": {0: "front", 1: "back", 2: "external"}.get(chars.get("android.lens.facing", 1), "back"),
+                "sensor_orientation": chars.get("android.sensor.orientation", 90),
+                "timestamp_source": "REALTIME" if chars.get("android.sensor.info.timestampSource", 1) == 1 else "UNKNOWN",
+                "physical_size_mm": chars.get("android.sensor.info.physicalSize"),
+                "pixel_array": chars.get("android.sensor.info.pixelArraySize"),
+                "active_array": chars.get("android.sensor.info.activeArraySize"),
+                "focal_lengths_mm": chars.get("android.lens.info.availableFocalLengths"),
+                "intrinsic_calibration": chars.get("android.lens.intrinsicCalibration"),
+                "pose_translation": chars.get("android.lens.poseTranslation")}},
+            "sensors": [{"type": TYPE_GYROSCOPE_UNCALIBRATED, "name": "twin gyroscope (uncalibrated)",
+                         "rate_hz": p["imu_rate_hz"]},
+                        {"type": TYPE_ACCELEROMETER, "name": "twin accelerometer", "rate_hz": p["imu_rate_hz"]}]}
+
+
+def render_scan(p: dict[str, Any], stop=lambda: False):
+    """Render frames and IMU. Returns (cam, frames [(t_true_s, gray, depth)], imu dict, traj, mesh)."""
+    from sim3d.sensors import apply_cmos_and_optics, synthesize_imu
+    from sim3d.trajectory import OisOscillator, OisSpec
+
+    cfg, cam, traj, mesh, renderer = build_sim(p)
+    t0 = traj.t_start + 0.3
+    n = int(p["duration_s"] * p["fps"])
+    times = t0 + np.arange(n) / p["fps"]
+    imu = synthesize_imu(traj, cfg.rig.imu, cfg.faults, cfg.master_seed)
+    t_imu = np.asarray(imu["t_ns"]) * 1e-9
+    keep = (t_imu >= times[0] - 0.25) & (t_imu <= times[-1] + 0.25)  # sensors run only while scanning
+    imu = {k: (np.asarray(v)[keep] if np.ndim(v) and len(v) == len(t_imu) else v) for k, v in imu.items()}
+    frames = []
+    for i, t in enumerate(times):
+        if stop():
+            return None
+        fr = renderer.render_camera_stream(cam, np.array([t]), OisOscillator(OisSpec(enabled=False), dt=0.001))[0]
+        rgb = apply_cmos_and_optics(fr.rgb_linear.reshape(cam.height, cam.width, 3), cam, cfg.faults,
+                                    cfg.master_seed, i)
+        gray = np.clip(np.round(rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114), 0, 255)
+        frames.append((float(fr.t_true_s), gray.astype(np.uint8), fr.depth_m))
+    return cam, frames, imu, traj, mesh
+
+
+def ground_truth(p, cam, frames, imu, traj, mesh, to_boot) -> dict[str, np.ndarray]:
+    t_s = imu["t_ns"] * 1e-9
+    R = np.empty((len(t_s), 3, 3))
+    P = np.empty((len(t_s), 3))
+    for k, t in enumerate(t_s):
+        R[k], P[k] = traj.camera_pose(float(t), cam, None)
+    # visible surface: back-project every 4th depth pixel of every frame with its row pose
+    pts = []
+    h, w = cam.height, cam.width
+    vv, uu = np.mgrid[0:h:4, 0:w:4]
+    for t_true, _g, depth in frames:
+        d = depth.reshape(h, w)[vv, uu]
+        ok = d > 0
+        rows = vv[ok]
+        x = (uu[ok] + 0.5 - cam.cx) / cam.fx * d[ok]
+        y = (vv[ok] + 0.5 - cam.cy) / cam.fy * d[ok]
+        for r in np.unique(rows):
+            Rr, pr = traj.camera_pose(t_true + r / (h - 1) * p["rolling_shutter_s"], cam, None)
+            m = rows == r
+            pts.append(np.stack([x[m], y[m], d[ok][m]], 1) @ Rr.T + pr)
+    from sim3d.math_se3 import GRAVITY_W
+    return {"t_ns": to_boot(t_s), "R_wc": R, "p_wc": P, "visible_points": np.concatenate(pts).astype(np.float32),
+            "mesh_vertices": mesh.vertices.astype(np.float32), "mesh_faces": mesh.faces.astype(np.int32),
+            "gravity_w": np.asarray(GRAVITY_W, dtype=np.float64), "t_d_s": np.float64(p["t_d_s"]),
+            "K_opencv": np.array([cam.fx, cam.fy, cam.cx - 0.5, cam.cy - 0.5]), "R_dc": R_DC_BACK_90}
+
+
+def write_capture(path_host: str, p: dict[str, Any], dev: dict, session: dict, run_id: str, cam, frames, imu,
+                  to_boot) -> dict[str, Any]:
+    exp_ns, ro_ns = int(p["exposure_s"] * 1e9), int(p["rolling_shutter_s"] * 1e9)
+    create_ns = int(to_boot(np.array([frames[0][0] - 0.2]))[0])
+    w = CaptureWriter(path_host, f"scan3d-twin/{__version__}", json.dumps(dev), json.dumps(session), create_ns,
+                      {"run_id": run_id})
+    msgs: list[tuple[int, int, Any]] = []
+    for i, (t_true, gray, _d) in enumerate(frames):
+        t_sensor = int(to_boot(np.array([t_true - p["exposure_s"] / 2 - p["t_d_s"]]))[0])
+        hd = FrameHeader(t_sensor_ns=t_sensor, exposure_ns=exp_ns, frame_duration_ns=int(1e9 / p["fps"]),
+                         rolling_shutter_skew_ns=ro_ns, frame_number=i, iso=100, focus_distance_diopters=4.0,
+                         focal_length_mm=4.3, width=cam.width, height=cam.height, row_stride=cam.width,
+                         payload_bytes=cam.width * cam.height, flags=FLAG_AE_LOCKED | FLAG_AF_LOCKED,
+                         timestamp_source=TS_REALTIME, t_arrival_ns=t_sensor + exp_ns + ro_ns + 30_000_000)
+        msgs.append((hd.t_arrival_ns, 0, (hd, gray.tobytes())))
+    t_ns = to_boot(imu["t_ns"] * 1e-9)
+    gyro_d, acc_d = imu["gyro"] @ R_DC_BACK_90.T, imu["accel"] @ R_DC_BACK_90.T
+    for k in range(len(t_ns)):
+        msgs.append((int(t_ns[k]) + 2_000_000, 1, SensorEvent(int(t_ns[k]), TYPE_GYROSCOPE_UNCALIBRATED, 3,
+                                                              (*gyro_d[k], 0.0, 0.0, 0.0))))
+        msgs.append((int(t_ns[k]) + 2_000_000, 2, SensorEvent(int(t_ns[k]), TYPE_ACCELEROMETER, 3, tuple(acc_d[k]))))
+    msgs.sort(key=lambda m: (m[0], m[1]))
+    for arrival, kind, payload in msgs:
+        if kind == 0:
+            w.write_frame(p["camera"], payload[0], payload[1], arrival)
+        else:
+            w.write_sensor(payload, arrival)
+    stats = {"frames": w.frames, "sensor_events": w.sensor_events, "dropped_frames": 0, "queue_overflows": 0}
+    w.close(json.dumps(stats), msgs[-1][0] + 1)
+    return stats
+
+
+class ScanApp(VirtualApp):  # type: ignore[misc,valid-type]
+    package = PACKAGE
+    label = "3D Scan"
+
+    def report(self, run_id: str, body: dict[str, Any]) -> str:
+        path = posixpath.join(self.files_dir, f"report_{run_id}.json")
+        body = {"schema": "scan3d.report/1", "run_id": run_id, "app_version": __version__, **body,
+                "sim3d_twin": {"twin": True, "profile": self.device.profile.root.name,
+                               "physics": "sim3d tier1_cpu raycaster + synthesize_imu"}}
+        self.device.vfs.write(path, (json.dumps(body, indent=2) + "\n").encode())
+        return path
+
+    def run(self, intent: Intent) -> None:
+        ex = intent.extras
+        action = str(ex.get("action", "ui"))
+        if action == "ui":
+            self.log("I", "Scan3D", "scan UI shown; waiting for an action intent")
+            self.stop_event.wait()
+            return
+        run_id = str(ex.get("run_id") or time.strftime("%H%M%S-twin"))
+        p = scan_params(ex)
+        if action == "probe":
+            self.report(run_id, {"action": "probe", "status": "ok", "device": device_json(self, p), "errors": []})
+        elif action == "selftest":
+            self.report(run_id, {"action": "selftest", "status": "ok", "errors": [],
+                                 "native": {"census": "not run (twin has no NDK runtime)"},
+                                 "vulkan": {"available": False, "parity": "skipped", "error": "twin has no GPU"}})
+        elif action == "scan":
+            self.scan(run_id, p)
+        else:
+            self.report(run_id, {"action": action, "status": "error", "errors": [f"unknown action {action}"]})
+        self.log("I", "Scan3D", f"{action} {run_id} done")
+
+    def scan(self, run_id: str, p: dict[str, Any]) -> None:
+        if p["camera"] not in self.device.camera_ids():
+            self.report(run_id, {"action": "scan", "status": "error", "errors": [f"no camera {p['camera']}"]})
+            return
+        t_wall = time.time()
+        self.log("I", "Scan3D", f"scan {run_id}: {p['width']}x{p['height']} {p['fps']} fps {p['duration_s']} s")
+        out = render_scan(p, stop=self.stop_event.is_set)
+        if out is None:
+            return
+        cam, frames, imu, traj, mesh = out
+        base_ns = self.device.boottime_ns()
+        t_ref = frames[0][0] - 0.25
+
+        def to_boot(t_s):
+            return (base_ns + np.round((np.asarray(t_s) - t_ref) * 1e9)).astype(np.int64)
+
+        dev = device_json(self, p)
+        session = {"schema": "scan3d.session/1", "run_id": run_id, "camera_id": p["camera"], "width": p["width"],
+                   "height": p["height"], "target_fps": p["fps"], "duration_ms": int(p["duration_s"] * 1000),
+                   "controls": {"ae_lock": True, "af_lock": True, "ois": "off", "noise_reduction": "off"}}
+        mcap_dev = posixpath.join(self.files_dir, f"scan_{run_id}.mcap")
+        stats = write_capture(str(self.device.vfs.host(mcap_dev)), p, dev, session, run_id, cam, frames, imu,
+                              to_boot)
+        gt = ground_truth(p, cam, frames, imu, traj, mesh, to_boot)
+        buf = io.BytesIO()
+        np.savez_compressed(buf, **gt)
+        gt_dir = posixpath.join(GT_ROOT, run_id)
+        self.device.vfs.mkdir(gt_dir, parents=True)
+        self.device.vfs.write(posixpath.join(gt_dir, "gt.npz"), buf.getvalue())
+        self.report(run_id, {"action": "scan", "status": "ok", "mcap": mcap_dev, **stats,
+                             "duration_ms": int(p["duration_s"] * 1000), "errors": [],
+                             "render_wall_s": round(time.time() - t_wall, 1)})

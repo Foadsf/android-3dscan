@@ -1,0 +1,16 @@
+{
+  "name": "sm-n950f",
+  "description": "Samsung Galaxy Note8 (SM-N950F) back wide camera. The phone publishes no LENS_INTRINSIC_CALIBRATION, so intrinsics come from this profile.",
+  "source": "sim3d SM-N950F twin calibration (f = 1136.5 px at 1440 px width, principal point at the image centre); an assumption for the physical phone until a checkerboard calibration replaces it",
+  "cameras": {
+    "0": {
+      "width": 1440,
+      "height": 1080,
+      "fx": 1136.5,
+      "fy": 1136.5,
+      "cx": 719.5,
+      "cy": 539.5,
+      "convention": "OpenCV (pixel centres at integer coordinates)"
+    }
+  }
+}

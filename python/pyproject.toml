@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "android-3dscan"
 version = "0.1.0"
 description = "Host tools for android-3dscan: capture I/O, visual-inertial reconstruction, dense fusion, evaluation and the sim3d twin app"
-readme = "../README.md"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "scipy>=1.10", "opencv-python-headless>=4.8"]

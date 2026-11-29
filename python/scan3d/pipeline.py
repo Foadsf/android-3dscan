@@ -1,0 +1,135 @@
+"""Pose pipeline: capture -> gyro attitude -> KLT tracks -> rolling-shutter SfM -> metric scale -> gravity frame.
+
+Output poses are camera-to-world (R_wc, p_wc) at frame anchors (mid-exposure of the middle row), in a metric
+world frame whose origin is the first camera centre and whose z axis points up (against gravity)."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from .capture import (TYPE_ACCELEROMETER, TYPE_ACCELEROMETER_UNCALIBRATED, TYPE_GYROSCOPE,
+                      TYPE_GYROSCOPE_UNCALIBRATED, Capture, load_capture)
+from .geom import Intrinsics, camera_rotation, load_profile, resolve_intrinsics
+from .imu import GyroIntegrator
+from .scale import ScaleResult, estimate_scale, gravity_alignment
+from .sfm import FrameTiming, SfmResult, bundle_adjust, interp_pos, interp_weights, linear_init
+from .tracks import track_frames
+
+
+@dataclass
+class PoseResult:
+    camera_id: str
+    intr: Intrinsics
+    timing: FrameTiming
+    gyro: GyroIntegrator
+    sfm: SfmResult
+    scale: ScaleResult
+    R_align: np.ndarray            # gravity-aligned world <- first-camera world
+    anchor_ns: np.ndarray          # boot ns of each frame anchor (with estimated t_d)
+    R_wc: np.ndarray               # (n, 3, 3) metric, gravity-aligned
+    p_wc: np.ndarray               # (n, 3) metres
+    points_w: np.ndarray           # sparse points (metres, aligned world)
+    info: dict = field(default_factory=dict)
+
+    def pose_at_rows(self, frame: int, rows: np.ndarray, t_d: float | None = None):
+        """Camera-to-world rotation and centre for image rows of one frame (rolling shutter)."""
+        td = self.sfm.t_d if t_d is None else t_d
+        t = self.timing.row_times(self.gyro, np.full(len(rows), frame), rows.astype(np.float64), td)
+        R = self.R_align @ self.gyro.rotation_s(t, self.sfm.b_g)
+        anchors = self.timing.anchors(self.gyro, td)
+        p = interp_pos(self.p_wc, *interp_weights(anchors, t, np.full(len(rows), frame)))
+        return R, p
+
+
+def imu_in_camera(cap: Capture, R_dc: np.ndarray):
+    # Uncalibrated gyro first: no online bias jumps (BA estimates the bias); calibrated accel first.
+    gs = cap.sensor(TYPE_GYROSCOPE_UNCALIBRATED, TYPE_GYROSCOPE)
+    as_ = cap.sensor(TYPE_ACCELEROMETER, TYPE_ACCELEROMETER_UNCALIBRATED)
+    if gs is None or as_ is None or len(gs[1]) < 10 or len(as_[1]) < 10:
+        raise ValueError("capture has too few gyroscope/accelerometer events for visual-inertial recon")
+    g, a = gs[1], as_[1]
+    # v_c = R_dc^T v_d (row vectors: v @ R_dc)
+    return g[:, 0].astype(np.int64), g[:, 2:5] @ R_dc, a[:, 0].astype(np.int64), a[:, 2:5] @ R_dc
+
+
+def frame_timing(cap: Capture) -> FrameTiming:
+    h = cap.frames[0].header
+    return FrameTiming(np.array([f.header.t_sensor_ns for f in cap.frames], np.int64),
+                       np.array([f.header.exposure_ns for f in cap.frames]) * 1e-9,
+                       np.array([f.header.rolling_shutter_skew_ns for f in cap.frames]) * 1e-9, h.height)
+
+
+def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, max_features: int = 400,
+                   t_d0: float = 0.0, log=print) -> PoseResult:
+    camera_id = camera_id or cap.frames[0].camera_id
+    cap.frames = [f for f in cap.frames if f.camera_id == camera_id]
+    if len(cap.frames) < 5:
+        raise ValueError(f"camera {camera_id}: only {len(cap.frames)} frames")
+    intr = resolve_intrinsics(cap.frames[0].header, cap.device, camera_id, profile)
+    K = intr.K
+    R_dc = camera_rotation(cap.device, camera_id, profile)
+    tg, wg, ta, fa = imu_in_camera(cap, R_dc)
+    gyro = GyroIntegrator(tg, wg)
+    timing = frame_timing(cap)
+    anchors0 = timing.anchors(gyro, t_d0)
+    Rf = gyro.rotation_s(anchors0)
+    R_rel = [Rf[i].T @ Rf[i + 1] for i in range(len(Rf) - 1)]
+    tr = track_frames([f.image for f in cap.frames], K, R_rel, max_features=max_features)
+    log(f"tracks: {tr.n_tracks} tracks, {len(tr.frame)} observations over {len(cap.frames)} frames ({intr.source})")
+    P0, X0, li = linear_init(K, gyro, timing, tr, t_d0)
+    log(f"linear init: eig_ratio {li['eig_ratio']:.1f}, positive depth {li['positive_depth']:.3f}")
+    sfm = bundle_adjust(K, gyro, timing, tr, P0, X0, t_d0)
+    log(f"BA: rms {sfm.rms_px:.3f} px, inliers {sfm.inlier_ratio:.3f}, t_d {sfm.t_d * 1e3:.3f} ms, "
+        f"b_g {np.round(sfm.b_g, 5).tolist()}")
+    anchor_s = timing.anchors(gyro, sfm.t_d)
+    anchor_ns = (gyro.t0_ns + np.round(anchor_s * 1e9)).astype(np.int64)
+    sc = estimate_scale(sfm.positions, anchor_ns, gyro, ta, fa, sfm.b_g)
+    log(f"scale: s {sc.s:.4f} (linear {sc.linear_s:.4f}, |g| linear {sc.g_norm_linear:.3f}), "
+        f"b_a {np.round(sc.b_a, 3).tolist()}, residual {sc.residual_rms_m * 1e3:.2f} mm")
+    Ra = gravity_alignment(sc.g_w)
+    R_wc = Ra @ gyro.rotation_s(anchor_s, sfm.b_g)
+    p_wc = (sc.s * sfm.positions) @ Ra.T
+    pts = (sc.s * sfm.points) @ Ra.T
+    info = {"linear_init": li, "ba": sfm.info, "n_tracks": int(sfm.tracks.n_tracks),
+            "n_obs": int(len(sfm.tracks.frame)), "intrinsics_source": intr.source}
+    return PoseResult(camera_id, intr, timing, gyro, sfm, sc, Ra, anchor_ns, R_wc, p_wc, pts, info)
+
+
+def write_tum(path: Path, t_ns: np.ndarray, R: np.ndarray, p: np.ndarray) -> None:
+    """TUM trajectory: t[s] x y z qx qy qz qw (camera-to-world)."""
+    from scipy.spatial.transform import Rotation
+    q = Rotation.from_matrix(R).as_quat()
+    with open(path, "w", encoding="ascii") as f:
+        for t, pi, qi in zip(t_ns, p, q):
+            f.write(f"{t * 1e-9:.9f} {pi[0]:.6f} {pi[1]:.6f} {pi[2]:.6f} {qi[0]:.8f} {qi[1]:.8f} {qi[2]:.8f} {qi[3]:.8f}\n")
+
+
+def recon_summary(pr: PoseResult) -> dict:
+    return {"schema": "scan3d.recon/1", "camera_id": pr.camera_id,
+            "intrinsics": {"fx": pr.intr.fx, "fy": pr.intr.fy, "cx": pr.intr.cx, "cy": pr.intr.cy,
+                           "source": pr.intr.source},
+            "frames": int(len(pr.anchor_ns)), "t_d_s": pr.sfm.t_d, "b_g_extra_rad_s": pr.sfm.b_g.tolist(),
+            "reproj_rms_px": pr.sfm.rms_px, "inlier_ratio": pr.sfm.inlier_ratio, "scale": pr.scale.s,
+            "scale_linear": pr.scale.linear_s, "g_norm_linear": pr.scale.g_norm_linear,
+            "b_a": pr.scale.b_a.tolist(), "scale_residual_m": pr.scale.residual_rms_m,
+            "path_length_m": float(np.sum(np.linalg.norm(np.diff(pr.p_wc, axis=0), axis=1))), **pr.info}
+
+
+def run(capture_path: str | Path, out_dir: str | Path, profile_path: str | Path | None = None,
+        camera_id: str | None = None, dense: bool = True, log=print) -> dict:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cap = load_capture(capture_path, camera_id=camera_id)
+    if cap.data_crc_ok is False:
+        raise ValueError("capture data CRC mismatch (file corrupted)")
+    pr = estimate_poses(cap, load_profile(profile_path), camera_id, log=log)
+    write_tum(out / "trajectory.tum", pr.anchor_ns, pr.R_wc, pr.p_wc)
+    summary = recon_summary(pr)
+    if dense:
+        from .dense import reconstruct
+        summary["dense"] = reconstruct(cap, pr, out, log=log)
+    (out / "recon.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary

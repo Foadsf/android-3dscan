@@ -1,0 +1,131 @@
+"""Evaluation against ground truth (twin or lab): trajectory (Sim3/SE3 ATE, scale, rotation), time offset and
+surface accuracy / completeness / F-score. Gates are defined in docs/UNITS.md and stated before any run."""
+from __future__ import annotations
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from .geom import rot_angle_deg
+
+GATES = {"ate_sim3_mm": 15.0, "scale_error_pct": 5.0, "rot_err_deg": 1.0, "t_d_err_ms": 0.5,
+         "accuracy_mm": 12.0, "fscore_10mm": 0.65}
+
+
+def umeyama(src: np.ndarray, dst: np.ndarray, with_scale: bool) -> tuple[float, np.ndarray, np.ndarray]:
+    """s, R, t minimising |dst - (s R src + t)|."""
+    mu_s, mu_d = src.mean(0), dst.mean(0)
+    xs, xd = src - mu_s, dst - mu_d
+    U, D, Vt = np.linalg.svd(xd.T @ xs / len(src))
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        S[2, 2] = -1
+    R = U @ S @ Vt
+    s = float(np.trace(np.diag(D) @ S) / xs.var(0).sum()) if with_scale else 1.0
+    return s, R, mu_d - s * R @ mu_s
+
+
+def gt_poses_at(gt, t_ns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """GT camera rotation (nearest sample) and position (linear) at boot times."""
+    tg = gt["t_ns"].astype(np.int64)
+    k = np.clip(np.searchsorted(tg, t_ns), 1, len(tg) - 1)
+    a = ((t_ns - tg[k - 1]) / (tg[k] - tg[k - 1]))[:, None]
+    p = (1 - a) * gt["p_wc"][k - 1] + a * gt["p_wc"][k]
+    near = np.where(a[:, 0] < 0.5, k - 1, k)
+    return gt["R_wc"][near], p
+
+
+def trajectory_metrics(t_ns, p_est, R_est, gt) -> dict:
+    R_gt, p_gt = gt_poses_at(gt, t_ns)
+    s, R, t = umeyama(p_est, p_gt, True)
+    ate_sim3 = np.sqrt(np.mean(np.sum((s * p_est @ R.T + t - p_gt) ** 2, 1)))
+    _, R1, t1 = umeyama(p_est, p_gt, False)
+    ate_se3 = np.sqrt(np.mean(np.sum((p_est @ R1.T + t1 - p_gt) ** 2, 1)))
+    # rotation error after the best global rotation (yaw is not seen by position ATE on orbits)
+    Rg = R_gt @ np.swapaxes(R_est, 1, 2)
+    U, _, Vt = np.linalg.svd(Rg.sum(0))
+    Ra = U @ np.diag([1, 1, np.linalg.det(U @ Vt)]) @ Vt
+    rot = rot_angle_deg(Ra @ R_est, R_gt)
+    return {"ate_sim3_mm": 1e3 * float(ate_sim3), "ate_se3_mm": 1e3 * float(ate_se3),
+            "scale_error_pct": 100.0 * abs(1.0 / s - 1.0), "sim3_scale": float(s),
+            "rot_err_deg": float(np.sqrt(np.mean(rot ** 2))), "rot_err_max_deg": float(rot.max()),
+            "n_poses": int(len(t_ns)), "align": {"R": R1.tolist(), "t": t1.tolist()}}
+
+
+def sample_mesh(V: np.ndarray, F: np.ndarray, spacing: float, rng=None) -> np.ndarray:
+    rng = rng or np.random.default_rng(0)
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    n = np.maximum(1, np.ceil(area / spacing ** 2 * 2)).astype(int)
+    idx = np.repeat(np.arange(len(F)), n)
+    r1, r2 = rng.random(len(idx)), rng.random(len(idx))
+    flip = r1 + r2 > 1
+    r1, r2 = np.where(flip, 1 - r1, r1), np.where(flip, 1 - r2, r2)
+    return a[idx] + r1[:, None] * (b[idx] - a[idx]) + r2[:, None] * (c[idx] - a[idx])
+
+
+def surface_metrics(est_pts_world: np.ndarray, gt, thresholds_mm=(2.0, 5.0, 10.0)) -> dict:
+    """Accuracy: est -> GT mesh surface. Completeness: GT visible surface -> est. F-score at each threshold."""
+    if len(est_pts_world) == 0:
+        return {"n_est": 0, "accuracy_mm": float("inf"), **{f"fscore_{int(t)}mm": 0.0 for t in thresholds_mm}}
+    mesh_pts = sample_mesh(gt["mesh_vertices"].astype(np.float64), gt["mesh_faces"], 0.0005)
+    d_acc = cKDTree(mesh_pts).query(est_pts_world)[0] * 1e3
+    vis = gt["visible_points"].astype(np.float64)
+    d_cmp = cKDTree(est_pts_world).query(vis)[0] * 1e3
+    out = {"n_est": int(len(est_pts_world)), "n_gt_visible": int(len(vis)),
+           "accuracy_mm": float(np.mean(d_acc)), "accuracy_median_mm": float(np.median(d_acc)),
+           "completeness_mm": float(np.mean(d_cmp))}
+    for t in thresholds_mm:
+        p, r = float(np.mean(d_acc < t)), float(np.mean(d_cmp < t))
+        out[f"precision_{int(t)}mm"], out[f"recall_{int(t)}mm"] = p, r
+        out[f"fscore_{int(t)}mm"] = 2 * p * r / (p + r) if p + r > 0 else 0.0
+    return out
+
+
+def read_tum(path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    from scipy.spatial.transform import Rotation
+    a = np.loadtxt(path, ndmin=2)
+    return np.round(a[:, 0] * 1e9).astype(np.int64), a[:, 1:4], Rotation.from_quat(a[:, 4:8]).as_matrix()
+
+
+def read_ply_vertices(path) -> np.ndarray:
+    with open(path, "rb") as f:
+        n = 0
+        while True:
+            line = f.readline().decode("ascii").strip()
+            if line.startswith("element vertex"):
+                n = int(line.split()[-1])
+            if line == "end_header":
+                break
+        return np.frombuffer(f.read(12 * n), dtype="<f4").reshape(n, 3).astype(np.float64)
+
+
+def evaluate_dir(recon_dir, gt_path) -> dict:
+    """Metrics of a recon directory (trajectory.tum, recon.json, points.ply) against a gt.npz."""
+    import json
+    from pathlib import Path
+    d = Path(recon_dir)
+    gt = dict(np.load(gt_path))
+    t_ns, p, R = read_tum(d / "trajectory.tum")
+    m = trajectory_metrics(t_ns, p, R, gt)
+    rec = json.loads((d / "recon.json").read_text(encoding="utf-8"))
+    if "t_d_s" in gt and "t_d_s" in rec:
+        m["t_d_err_ms"] = 1e3 * abs(float(rec["t_d_s"]) - float(gt["t_d_s"]))
+    if (d / "points.ply").is_file():
+        R1, t1 = np.asarray(m["align"]["R"]), np.asarray(m["align"]["t"])
+        pts = read_ply_vertices(d / "points.ply") @ R1.T + t1  # metric (SE3) alignment: scale errors count
+        m.update(surface_metrics(pts, gt))
+    m.pop("align")
+    return {"metrics": m, "gate": gate(m)}
+
+
+def gate(metrics: dict) -> dict:
+    checks = {}
+    for k, lim in GATES.items():
+        v = metrics.get(k)
+        if v is None:
+            checks[k] = {"value": None, "limit": lim, "pass": None}
+            continue
+        ok = v > lim if k.startswith("fscore") else v < lim
+        checks[k] = {"value": v, "limit": lim, "pass": bool(ok)}
+    vals = [c["pass"] for c in checks.values()]
+    return {"checks": checks, "pass": all(v is True for v in vals), "inconclusive": any(v is None for v in vals)}
