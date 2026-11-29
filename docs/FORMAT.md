@@ -1,0 +1,69 @@
+# Capture format (MCAP profile `scan3d`)
+
+A scan is one [MCAP](https://mcap.dev) file written on the phone by the C++ core (`core/src/capture.cpp`, `core/src/mcap_writer.cpp`) and read on the host by `python/scan3d/mcapio.py`. The Python writer produces byte-identical files (tested in `python/tests/test_capture_io.py`), and any MCAP reader can open the file, list its channels and dump messages.
+
+## Records
+
+| Record | Content |
+|---|---|
+| Header | profile `scan3d`, library `android-3dscan <version>` |
+| Schema | `scan3d.FrameV1` and `scan3d.SensorEventV1`, encoding `scan3d-c-struct`; the schema data is a plain-text description of the layout below |
+| Channel | `/camera/<id>/image` per camera, `/sensor/<name>` per Android sensor type (`/sensor/gyroscope_uncalibrated`, `/sensor/accelerometer`, unknown types as `/sensor/type_<n>`), message encoding `scan3d-le` |
+| Message | log time = frame `t_sensor_ns` or `SensorEvent.timestamp`; publish time = arrival time |
+| Attachment `device.json` | phone model, Android version, every camera's characteristics (sizes, orientation, facing, timestamp source, intrinsics if published), sensor list |
+| Attachment `session.json` | the scan parameters and the controls actually applied (AE/AF lock outcome, exposure, ISO) |
+| Attachment `stats.json` | frames, sensor events, drops, queue overflows, write errors |
+| Metadata `scan3d` | `run_id` |
+
+All integers and floats are little-endian. Timestamps are signed 64-bit nanoseconds on `CLOCK_BOOTTIME` when the camera reports `SENSOR_INFO_TIMESTAMP_SOURCE = REALTIME`.
+
+## `scan3d.FrameV1` (128-byte header + payload)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | u32 | magic | `0x46443353` ("S3DF") |
+| 4 | u16 | version | 1 |
+| 6 | u16 | header_bytes | 128 |
+| 8 | i64 | t_sensor_ns | `SENSOR_TIMESTAMP`: start of exposure of row 0 |
+| 16 | i64 | exposure_ns | |
+| 24 | i64 | frame_duration_ns | |
+| 32 | i64 | rolling_shutter_skew_ns | row 0 to last row; 0 if unknown (API < 23) |
+| 40 | i64 | frame_number | |
+| 48 | i32 | iso | |
+| 52 | f32 | focus_distance_diopters | |
+| 56 | f32 | focal_length_mm | |
+| 60 | f32 ×4 | fx, fy, cx, cy | payload pixels, OpenCV convention; 0 = unknown |
+| 76 | f32 ×2 | ois_shift_x_px, ois_shift_y_px | mean OIS sample shift, as reported (API 33+) |
+| 84 | u16 ×2 | width, height | payload size |
+| 88 | u32 | row_stride | bytes per payload row (the app writes compact rows: stride = width) |
+| 92 | u32 | pixel_format | 1 = Y8 (luma plane of YUV_420_888) |
+| 96 | u32 | flags | bit 0 torch, 1 AE locked, 2 AF locked, 3 OIS on, 4 flash fired, 5 intrinsics from `LENS_INTRINSIC_CALIBRATION` |
+| 100 | u32 | payload_bytes | |
+| 104 | f32 | gyro_norm_rad_s | NaN when unknown |
+| 108 | u32 | timestamp_source | 0 unknown, 1 realtime |
+| 112 | i64 | t_arrival_ns | `elapsedRealtimeNanos()` on arrival; diagnostics only |
+| 120 | — | reserved | zero |
+
+## `scan3d.SensorEventV1` (40 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | i64 | t_ns (`SensorEvent.timestamp`) |
+| 8 | i32 | type (Android `Sensor.TYPE_*`) |
+| 12 | i32 | accuracy |
+| 16 | f32 ×6 | values[0..5]; uncalibrated sensors carry their bias estimate in values[3..5] |
+
+## Compatibility rules
+
+- A reader rejects a frame whose magic or version it does not know, and skips channels whose schema it does not know.
+- New fields go into the reserved bytes or a new schema version (`scan3d.FrameV2`); offsets of existing fields never move.
+- Frame and sensor messages are written in arrival order. Readers sort by log time.
+
+## Reconstruction outputs (`scan3d recon -o DIR`)
+
+| File | Content |
+|---|---|
+| `trajectory.tum` | `t_s tx ty tz qx qy qz qw` per frame anchor (mid-exposure of the middle row), metric, gravity along −z |
+| `recon.json` | schema `scan3d.recon/1`: intrinsics and their source, `t_d`, gyro and accel bias, scale, gravity, BA statistics, dense statistics |
+| `points.ply` | dense point cloud (binary little-endian PLY) |
+| `mesh.ply` | TSDF mesh (marching tetrahedra) |
