@@ -25,3 +25,7 @@ results-twin/**/*.pkl
 results-twin/**/*.ply
 results-twin/**/*.tum
 results-twin/**/recon*/
+
+# shared signing key (see android/app/build.gradle.kts)
+*.keystore
+*.jks

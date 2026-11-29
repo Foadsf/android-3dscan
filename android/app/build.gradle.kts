@@ -35,9 +35,26 @@ android {
         }
     }
 
+    // Optional shared debug key, as in the author's other apps: if `debug.keystore` exists next to
+    // settings.gradle.kts (gitignored), every machine that has it signs identically; otherwise
+    // ~/.android/debug.keystore is used.
+    val sharedDebugKey = rootProject.file("debug.keystore")
+    if (sharedDebugKey.exists()) {
+        signingConfigs {
+            getByName("debug") {
+                storeFile = sharedDebugKey
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Release builds are signed with the debug key so they install directly (GitHub releases).
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

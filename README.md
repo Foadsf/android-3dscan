@@ -11,7 +11,9 @@ Status: early. The pipeline works end to end on the twin; it has not yet been va
 
 ## Quick start
 
-Build the app (JDK 17 and an Android SDK with NDK 26.1.10909125):
+Install the APK from [Releases](https://github.com/Foadsf/android-3dscan/releases/latest): download `scan3d-<version>.apk` on the phone and open it (allow "install unknown apps"), or `adb install -r -g scan3d-<version>.apk`. One universal APK covers all four ABIs. It is signed with a debug key, so it installs directly but is not a Play Store build.
+
+Or build the app yourself (JDK 17 and an Android SDK with NDK 26.1.10909125):
 
 ```sh
 cd android && ./gradlew assembleDebug

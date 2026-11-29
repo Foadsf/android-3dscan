@@ -32,7 +32,7 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;3.22.1" \
             "build-tools;$BUILD_TOOLS" "platforms;android-37.0"
-      - name: Build debug and release (unsigned) APKs
+      - name: Build debug and release (debug-key signed) APKs
         working-directory: android
         run: ./gradlew --no-daemon assembleDebug assembleRelease
       - name: Manifest checks (package, SDK levels, ABIs, no INTERNET)
@@ -51,10 +51,10 @@ jobs:
           ZA="$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign"
           READELF="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           for APK in android/app/build/outputs/apk/debug/app-debug.apk \
-                     android/app/build/outputs/apk/release/app-release-unsigned.apk; do
+                     android/app/build/outputs/apk/release/app-release.apk; do
             "$ZA" -c -P 16 -v 4 "$APK" | tail -3
           done
-          rm -rf elf && mkdir elf && cd elf && unzip -q ../android/app/build/outputs/apk/release/app-release-unsigned.apk 'lib/*'
+          rm -rf elf && mkdir elf && cd elf && unzip -q ../android/app/build/outputs/apk/release/app-release.apk 'lib/*'
           for SO in lib/*/libscan3d_jni.so; do
             echo "== $SO"; "$READELF" -lW "$SO" | grep LOAD
             [ "$("$READELF" -lW "$SO" | grep LOAD | grep -vc ' 0x4000$')" = 0 ]
@@ -64,7 +64,7 @@ jobs:
           name: scan3d-apks
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/release/app-release-unsigned.apk
+            android/app/build/outputs/apk/release/app-release.apk
 
   emulator:
     needs: build
