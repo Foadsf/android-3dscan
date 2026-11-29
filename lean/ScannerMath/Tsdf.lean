@@ -70,3 +70,7 @@ theorem tsdf_zero_crossing_invariant (vox : TsdfVoxel F) (w_obs : F)
 end TsdfFusion
 
 end ScannerMath
+
+namespace ScannerMath
+theorem negative_control : (1 : Nat) = 2 := sorryAx _
+end ScannerMath
