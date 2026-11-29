@@ -1,0 +1,106 @@
+// Capture writer: CRC vector, MCAP framing, data/summary CRCs, record walk, header round trip.
+// SPDX-License-Identifier: Apache-2.0
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "check.hpp"
+#include "scan3d/capture.hpp"
+#include "scan3d/crc32.hpp"
+
+using namespace scan3d;
+
+namespace {
+
+template <typename T>
+T rd(const std::vector<uint8_t>& b, size_t off) {
+    T v;
+    std::memcpy(&v, &b[off], sizeof v);
+    return v;
+}
+
+std::string write_sample(const std::string& dir) {
+    const std::string path = dir + "/test_capture.mcap";
+    CaptureWriter w;
+    CHECK(w.open(path, "android-3dscan-test", "{\"model\":\"test\"}", "{\"cameras\":[]}", 1000, {{"run_id", "t1"}}));
+    std::vector<uint8_t> px(16 * 8);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = static_cast<uint8_t>(i * 7);
+    for (int k = 0; k < 3; ++k) {
+        FrameHeaderV1 h;
+        h.t_sensor_ns = 5000000 + k * 33000000LL;
+        h.exposure_ns = 8000000;
+        h.width = 16;
+        h.height = 8;
+        h.row_stride = 16;
+        h.payload_bytes = 16 * 8;
+        h.fx = 12.5f;
+        h.gyro_norm_rad_s = NAN;
+        h.frame_number = k;
+        CHECK(w.write_frame("0", h, px.data(), h.t_sensor_ns + 1000));
+        for (int j = 0; j < 4; ++j) {
+            SensorEventV1 e;
+            e.t_ns = h.t_sensor_ns + j * 2500000LL;
+            e.type = (j % 2) ? 16 : 35;
+            e.v[0] = 0.1f * j;
+            CHECK(w.write_sensor(e, e.t_ns + 500));
+        }
+    }
+    CHECK(w.frames() == 3 && w.sensor_events() == 12);
+    CHECK(w.close("{\"frames\":3}", 999999999));
+    return path;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string dir = argc > 1 ? argv[1] : ".";
+    CHECK(crc32_update(0, "123456789", 9) == 0xCBF43926u);
+    CHECK(crc32_update(crc32_update(0, "1234", 4), "56789", 5) == 0xCBF43926u);
+
+    const std::string path = write_sample(dir);
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (check::has_flag(argc, argv, "--corrupt") && b.size() > 200) b[100] ^= 0x40;  // inside the data section
+
+    const uint8_t magic[8] = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+    CHECK(b.size() > 64 && std::memcmp(b.data(), magic, 8) == 0 && std::memcmp(&b[b.size() - 8], magic, 8) == 0);
+    const size_t foot = b.size() - 8 - 29;  // footer record: opcode + u64 len + 20 bytes
+    CHECK(b[foot] == 0x02 && rd<uint64_t>(b, foot + 1) == 20);
+    const auto summary_start = rd<uint64_t>(b, foot + 9);
+    const auto summary_offset_start = rd<uint64_t>(b, foot + 17);
+    CHECK(summary_start < summary_offset_start && summary_offset_start < foot);
+    const uint32_t scrc = crc32_update(0, &b[summary_start], foot + 25 - summary_start);
+    CHECK(scrc == rd<uint32_t>(b, foot + 25));
+    const size_t data_end = summary_start - 13;
+    CHECK(b[data_end] == 0x0F);
+    CHECK(crc32_update(0, b.data(), data_end) == rd<uint32_t>(b, data_end + 9));
+
+    // Walk the data section and decode every message.
+    size_t pos = 8, frames = 0, sensors = 0;
+    while (pos < data_end) {
+        const uint8_t op = b[pos];
+        const auto len = rd<uint64_t>(b, pos + 1);
+        if (op == 0x05) {
+            const size_t body = pos + 9 + 22;
+            const size_t n = len - 22;
+            FrameHeaderV1 h;
+            SensorEventV1 e;
+            if (n >= kFrameHeaderBytes && decode_frame_header(&b[body], n, &h)) {
+                CHECK(h.width == 16 && h.payload_bytes == n - kFrameHeaderBytes && std::isnan(h.gyro_norm_rad_s));
+                CHECK(rd<uint64_t>(b, pos + 9 + 6) == static_cast<uint64_t>(h.t_sensor_ns));
+                ++frames;
+            } else if (n == kSensorEventBytes && decode_sensor_event(&b[body], n, &e)) {
+                CHECK(e.type == 16 || e.type == 35);
+                ++sensors;
+            }
+        }
+        pos += 9 + len;
+    }
+    CHECK(pos == data_end);
+    CHECK(frames == 3 && sensors == 12);
+    CHECK(sensor_topic(16) == "/sensor/gyroscope_uncalibrated" && sensor_topic(77) == "/sensor/type_77");
+    return check::finish("test_capture");
+}

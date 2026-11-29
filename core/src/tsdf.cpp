@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+// Voxel-hash TSDF (8^3 blocks) with ray-based integration and marching-tetrahedra extraction.
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "scan3d/dense.hpp"
+
+namespace scan3d {
+namespace {
+
+constexpr int kB = 8;  // block edge in voxels
+
+struct Block {
+    std::array<float, kB * kB * kB> sdf;
+    std::array<float, kB * kB * kB> w;
+    Block() {
+        sdf.fill(1.f);
+        w.fill(0.f);
+    }
+};
+
+inline int64_t pack(int x, int y, int z) {
+    const int64_t o = 1 << 20;
+    return ((x + o) & 0x1FFFFF) | (((y + o) & 0x1FFFFF) << 21) | (((z + o) & 0x1FFFFF) << 42);
+}
+
+inline int floordiv(int a, int b) { return (a >= 0) ? a / b : -((-a + b - 1) / b); }
+
+struct EdgeKey {
+    int64_t a, b;
+    bool operator==(const EdgeKey& o) const { return a == o.a && b == o.b; }
+};
+struct EdgeHash {
+    size_t operator()(const EdgeKey& k) const {
+        return std::hash<int64_t>()(k.a) ^ (std::hash<int64_t>()(k.b) * 0x9E3779B97F4A7C15ull);
+    }
+};
+
+}  // namespace
+
+struct TsdfVolume::Impl {
+    double vsize, trunc;
+    std::unordered_map<int64_t, Block> blocks;
+
+    Block& block_at(int bx, int by, int bz) { return blocks[pack(bx, by, bz)]; }
+    const Block* find_block(int bx, int by, int bz) const {
+        auto it = blocks.find(pack(bx, by, bz));
+        return it == blocks.end() ? nullptr : &it->second;
+    }
+    // Voxel (integer grid) value lookup; returns false when unobserved.
+    bool voxel(int x, int y, int z, float* sdf, float* w) const {
+        const int bx = floordiv(x, kB), by = floordiv(y, kB), bz = floordiv(z, kB);
+        const Block* b = find_block(bx, by, bz);
+        if (!b) return false;
+        const int i = (x - bx * kB) + kB * ((y - by * kB) + kB * (z - bz * kB));
+        *sdf = b->sdf[i];
+        *w = b->w[i];
+        return *w > 0;
+    }
+    void update(int x, int y, int z, float sdf, float weight) {
+        const int bx = floordiv(x, kB), by = floordiv(y, kB), bz = floordiv(z, kB);
+        Block& b = block_at(bx, by, bz);
+        const int i = (x - bx * kB) + kB * ((y - by * kB) + kB * (z - bz * kB));
+        const float w0 = b.w[i];
+        b.sdf[i] = (b.sdf[i] * w0 + sdf * weight) / (w0 + weight);
+        b.w[i] = std::min(w0 + weight, 255.f);
+    }
+};
+
+TsdfVolume::TsdfVolume(double voxel_size, double truncation) : impl_(new Impl{voxel_size, truncation, {}}) {}
+TsdfVolume::~TsdfVolume() { delete impl_; }
+size_t TsdfVolume::block_count() const { return impl_->blocks.size(); }
+
+void TsdfVolume::integrate(const RowPoseView& v, const float* depth, int pixel_step, float max_depth) {
+    const double vs = impl_->vsize, mu = impl_->trunc;
+    pixel_step = std::max(pixel_step, 1);
+    for (int y = 0; y < v.height; y += pixel_step) {
+        const double* R = v.R + 9 * y;
+        const double* C = v.C + 3 * y;
+        for (int x = 0; x < v.width; x += pixel_step) {
+            const float z = depth[static_cast<size_t>(y) * v.width + x];
+            if (!(z > 0) || z > max_depth) continue;
+            const double xc = (x - v.cx) / v.fx, yc = (y - v.cy) / v.fy;
+            const double n = std::sqrt(xc * xc + yc * yc + 1.0);
+            double dir[3];
+            for (int i = 0; i < 3; ++i) dir[i] = (R[3 * i] * xc + R[3 * i + 1] * yc + R[3 * i + 2]) / n;
+            const double r = z * n;  // range along the ray
+            const int steps = static_cast<int>(std::ceil(2 * mu / (0.5 * vs)));
+            for (int k = 0; k <= steps; ++k) {
+                const double t = r - mu + k * (0.5 * vs);
+                if (t <= 0) continue;
+                const int ix = static_cast<int>(std::floor((C[0] + t * dir[0]) / vs + 0.5));
+                const int iy = static_cast<int>(std::floor((C[1] + t * dir[1]) / vs + 0.5));
+                const int iz = static_cast<int>(std::floor((C[2] + t * dir[2]) / vs + 0.5));
+                // signed distance of the voxel centre along this ray
+                const double tc = (ix * vs - C[0]) * dir[0] + (iy * vs - C[1]) * dir[1] + (iz * vs - C[2]) * dir[2];
+                const double sdf = r - tc;
+                if (sdf < -mu) continue;
+                impl_->update(ix, iy, iz, static_cast<float>(std::min(1.0, sdf / mu)), 1.f);
+            }
+        }
+    }
+}
+
+bool TsdfVolume::sample(const double X[3], float* sdf) const {
+    const double vs = impl_->vsize;
+    const double gx = X[0] / vs, gy = X[1] / vs, gz = X[2] / vs;
+    const int x0 = static_cast<int>(std::floor(gx)), y0 = static_cast<int>(std::floor(gy)),
+              z0 = static_cast<int>(std::floor(gz));
+    const double fx = gx - x0, fy = gy - y0, fz = gz - z0;
+    double acc = 0;
+    for (int c = 0; c < 8; ++c) {
+        const int dx = c & 1, dy = (c >> 1) & 1, dz = (c >> 2) & 1;
+        float s, w;
+        if (!impl_->voxel(x0 + dx, y0 + dy, z0 + dz, &s, &w)) return false;
+        acc += s * (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy) * (dz ? fz : 1 - fz);
+    }
+    *sdf = static_cast<float>(acc * impl_->trunc);
+    return true;
+}
+
+Mesh TsdfVolume::extract(float min_weight) const {
+    static const int kTets[6][4] = {{0, 1, 3, 7}, {0, 3, 2, 7}, {0, 2, 6, 7}, {0, 6, 4, 7}, {0, 4, 5, 7}, {0, 5, 1, 7}};
+    Mesh m;
+    std::unordered_map<EdgeKey, int32_t, EdgeHash> edge_vertex;
+    const double vs = impl_->vsize;
+    auto vertex_on_edge = [&](const int (&p)[8][3], const float* s, int a, int b) {
+        int64_t ka = pack(p[a][0], p[a][1], p[a][2]), kb = pack(p[b][0], p[b][1], p[b][2]);
+        if (ka > kb) std::swap(ka, kb), std::swap(a, b);
+        const EdgeKey key{ka, kb};
+        auto it = edge_vertex.find(key);
+        if (it != edge_vertex.end()) return it->second;
+        const float t = s[a] / (s[a] - s[b]);
+        const auto idx = static_cast<int32_t>(m.vertices.size() / 3);
+        for (int i = 0; i < 3; ++i)
+            m.vertices.push_back(static_cast<float>((p[a][i] + t * (p[b][i] - p[a][i])) * vs));
+        edge_vertex.emplace(key, idx);
+        return idx;
+    };
+    auto emit = [&](int32_t i0, int32_t i1, int32_t i2, const double out_dir[3]) {
+        const float* v0 = &m.vertices[3 * i0];
+        const float* v1 = &m.vertices[3 * i1];
+        const float* v2 = &m.vertices[3 * i2];
+        const double e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+        const double e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+        const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const bool flip = n[0] * out_dir[0] + n[1] * out_dir[1] + n[2] * out_dir[2] < 0;
+        m.faces.push_back(i0);
+        m.faces.push_back(flip ? i2 : i1);
+        m.faces.push_back(flip ? i1 : i2);
+    };
+    for (const auto& kv : impl_->blocks) {
+        const int64_t key = kv.first;
+        const int bx = static_cast<int>(key & 0x1FFFFF) - (1 << 20);
+        const int by = static_cast<int>((key >> 21) & 0x1FFFFF) - (1 << 20);
+        const int bz = static_cast<int>((key >> 42) & 0x1FFFFF) - (1 << 20);
+        for (int lz = 0; lz < kB; ++lz)
+            for (int ly = 0; ly < kB; ++ly)
+                for (int lx = 0; lx < kB; ++lx) {
+                    int p[8][3];
+                    float s[8];
+                    bool ok = true;
+                    for (int c = 0; c < 8 && ok; ++c) {
+                        p[c][0] = bx * kB + lx + (c & 1);
+                        p[c][1] = by * kB + ly + ((c >> 1) & 1);
+                        p[c][2] = bz * kB + lz + ((c >> 2) & 1);
+                        float w;
+                        ok = impl_->voxel(p[c][0], p[c][1], p[c][2], &s[c], &w) && w >= min_weight;
+                    }
+                    if (!ok) continue;
+                    for (const auto& t : kTets) {
+                        int in[4], out[4], ni = 0, no = 0;
+                        for (int k = 0; k < 4; ++k) (s[t[k]] < 0 ? in[ni++] : out[no++]) = t[k];
+                        if (ni == 0 || ni == 4) continue;
+                        double ci[3] = {0, 0, 0}, co[3] = {0, 0, 0};
+                        for (int k = 0; k < ni; ++k)
+                            for (int i = 0; i < 3; ++i) ci[i] += p[in[k]][i] / double(ni);
+                        for (int k = 0; k < no; ++k)
+                            for (int i = 0; i < 3; ++i) co[i] += p[out[k]][i] / double(no);
+                        const double dir[3] = {co[0] - ci[0], co[1] - ci[1], co[2] - ci[2]};
+                        if (ni == 1 || ni == 3) {
+                            const int apex = ni == 1 ? in[0] : out[0];
+                            const int* others = ni == 1 ? out : in;
+                            emit(vertex_on_edge(p, s, apex, others[0]), vertex_on_edge(p, s, apex, others[1]),
+                                 vertex_on_edge(p, s, apex, others[2]), dir);
+                        } else {
+                            const int32_t a = vertex_on_edge(p, s, in[0], out[0]);
+                            const int32_t b = vertex_on_edge(p, s, in[0], out[1]);
+                            const int32_t c = vertex_on_edge(p, s, in[1], out[1]);
+                            const int32_t d = vertex_on_edge(p, s, in[1], out[0]);
+                            emit(a, b, c, dir);
+                            emit(a, c, d, dir);
+                        }
+                    }
+                }
+    }
+    return m;
+}
+
+}  // namespace scan3d
