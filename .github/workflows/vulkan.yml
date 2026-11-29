@@ -1,0 +1,44 @@
+name: vulkan
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lavapipe:
+    # Builds the core with the Vulkan backend and runs the bit-exact Census 5x5 parity test on Mesa
+    # lavapipe (software Vulkan). The job fails if the parity test is skipped.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - name: Install toolchain and software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc
+          ls /usr/share/vulkan/icd.d/
+      - name: SPIR-V header is up to date
+        run: |
+          glslc --version
+          python3 core/vulkan/compile_shaders.py
+          git diff --exit-code -- core/vulkan/census5x5_spv.h
+      - name: Configure
+        run: cmake -S core -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSCAN3D_VULKAN=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test on lavapipe (a skip is a failure)
+        run: |
+          ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          echo "ICD: $ICD"
+          export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD"
+          vulkaninfo --summary | grep -E 'deviceName|apiVersion' || true
+          ctest --test-dir build --output-on-failure -V 2>&1 | tee ctest.log
+          test "${PIPESTATUS[0]}" -eq 0
+          ! grep -Eqi 'skipped|SKIP:|Not Run' ctest.log
+          grep -q 'device: llvmpipe' ctest.log
+          grep -q 'PASS: 0 total mismatches' ctest.log
+          grep -q 'FAIL: 1 total mismatches' ctest.log
+          ./build/vulkan/test_vk_census --selftest | tee selftest.json
+          grep -q '"parity":"pass"' selftest.json

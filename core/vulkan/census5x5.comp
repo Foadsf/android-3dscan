@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+// Census 5x5, bit-exact with scan3d::census5x5 (core/src/census.cpp). Input bytes are packed four
+// per uint (little-endian) in a storage buffer; one invocation per output pixel.
+// Compile: python compile_shaders.py  (glslc --target-env=vulkan1.0 -> census5x5_spv.h)
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { uint data[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint data[]; } dst;
+
+layout(push_constant) uniform PC {
+    int width;
+    int height;
+    int stride;
+} pc;
+
+uint px(int x, int y) {
+    uint i = uint(y * pc.stride + x);
+    return (src.data[i >> 2] >> ((i & 3u) * 8u)) & 255u;
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+    uint bits = 0u;
+    if (x >= 2 && y >= 2 && x < pc.width - 2 && y < pc.height - 2) {
+        uint c = px(x, y);
+        int k = 0;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                if (px(x + dx, y + dy) < c) bits |= (1u << uint(k));
+                ++k;
+            }
+        }
+    }
+    dst.data[y * pc.width + x] = bits;
+}
