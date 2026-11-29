@@ -30,14 +30,14 @@ android-3dscan started from two inputs: a design conversation ("Android Smartpho
 | Source | Here | Why |
 |---|---|---|
 | Tightly coupled VIO (filter or sliding window) | Offline batch: gyro attitude, rolling-shutter SfM with gyro rotations, a loosely coupled accelerometer scale as the initial value, then one tightly coupled visual-inertial bundle adjustment (pixels and preintegrated accelerometer rows share the camera centres) | The capture is processed after the scan, so a batch solution is both simpler and more accurate than a real-time filter |
-| SGM on rectified stereo pairs | SGM (Census 5×5 cost, 8 paths) over the depth labels of a multi-view plane sweep that projects with per-row rolling-shutter poses, then a multi-view consistency filter | Rectification assumes global-shutter pinhole pairs; a phone moving during readout breaks that assumption |
+| SGM on rectified stereo pairs | SGM (Census 5×5 cost, 8 paths) over the depth labels of a multi-view plane sweep that projects with per-row rolling-shutter poses, then a noise-relative texture mask and a multi-view consistency filter (agreement with ≥ 2 neighbouring keyframes) | Rectification assumes global-shutter pinhole pairs; a phone moving during readout breaks that assumption |
 | Marching cubes | Marching tetrahedra on a voxel-hash TSDF | No case tables (which are a common source of transcription bugs), watertight by construction |
 | Camera-IMU lever arm | Assumed zero | 1–2 cm on a phone; it biases the accelerometer by ω²r, negligible at handheld rates ([UNITS.md](UNITS.md)) |
 | Front cameras | `R_dc` derived for `LENS_FACING_FRONT` | **Open**: not verified on hardware |
 | Camera centre of a rolling-shutter row | Visual-only BA: linear interpolation between frame anchors. VI-BA: the row's frame anchor plus the accelerometer-integrated displacement within the frame | Hand tremor (6–12 Hz) is sampled at ~3 points per period by 30 fps anchors, so no interpolation follows it; BA then inflates the anchors' high-frequency motion and a scale fitted to those positions comes out 9–11 % low on synthetic data and 10–30 % low on the twin, worse the better BA converges. The accelerometer measures that motion directly |
 | Scale from accelerometer | Initial value: maximum-likelihood fit with the visual positions as noisy measurements of a free trajectory (variance-component estimation). Final: the VI-BA, with its posterior standard deviation reported | Regressing the accelerometer on visual displacements is an errors-in-variables problem that attenuates the scale |
 | Camera-IMU offset `t_d` | Estimated inside the VI-BA (preintegrated terms linearised in `t_d`), with a weak 50 ms prior | From images alone `t_d` is nearly unobservable: per-frame positions absorb it, and under constant attitude it is exactly unobservable. The accelerometer rows make it observable |
-| Bundle adjustment solver | Levenberg–Marquardt with analytic Jacobians (forward differences only for `b_g`, `t_d`), Huber IRLS on 2-D pixel errors, points eliminated by Schur complement | A generic trust-region solver with finite-difference sparse Jacobians reported convergence while barely moving from its start |
+| Bundle adjustment solver | Levenberg–Marquardt with analytic Jacobians (forward differences only for `b_g`, `t_d`), Huber IRLS on 2-D pixel errors, points eliminated by Schur complement, track-level outlier rejection (σ-relative thresholds, a track goes when > 10 % of its observations are outliers) | A generic trust-region solver with finite-difference sparse Jacobians reported convergence while barely moving from its start |
 
 ## Verification
 
@@ -52,7 +52,7 @@ android-3dscan started from two inputs: a design conversation ("Android Smartpho
 
 A twin pass shows that the software, file formats and app flows work end to end. It does not show the accuracy of a physical phone. In particular:
 
-- **Resolution**: the twin renders 320×240 by default (CPU ray tracer, ~3 s per frame); the app records 1280×720.
+- **Resolution**: `scan3d twin-e2e` renders 640×480 (CPU ray tracer); the app records 1280×720. At 320×240 the per-frame hand tremor (~0.9 px) falls below the tracking noise (~1.2 px), and the accelerometer scale comes out 12–17 % low.
 - **Scene**: a textured synthetic object with ideal Lambertian shading; no specular highlights, no auto-exposure drift, no lens distortion.
 - **Motion**: a helical orbit (one loop in 20 s) with multi-sine tremor at 5.9–11.3 Hz; real hands are broadband and less regular.
 - **IMU**: modelled bias, noise, misalignment and scale; no temperature drift, no sensor-hub batching jitter.

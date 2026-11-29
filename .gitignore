@@ -18,3 +18,10 @@ results-twin/runs/
 lean/.lake/
 *.mcap
 !python/tests/data/*.mcap
+
+# twin runs: commit the JSON evidence only
+results-twin/**/*.npz
+results-twin/**/*.pkl
+results-twin/**/*.ply
+results-twin/**/*.tum
+results-twin/**/recon*/

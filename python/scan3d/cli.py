@@ -75,8 +75,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--serial", default="127.0.0.1:5600")
     p.add_argument("--run-id", default="e2e")
     p.add_argument("--duration-ms", type=int, default=6000)
-    p.add_argument("--width", type=int, default=320)
-    p.add_argument("--height", type=int, default=240)
+    # 640x480: at 320x240 the per-frame tremor (~0.9 px) is below the tracking noise and the scale gate fails
+    p.add_argument("--width", type=int, default=640)
+    p.add_argument("--height", type=int, default=480)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--apk", help="install this APK on the twin first (the real app build)")

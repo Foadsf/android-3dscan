@@ -1,9 +1,11 @@
-"""Dense stage: rolling-shutter plane-sweep SGM on keyframes (native core), multi-view consistency filter,
-TSDF fusion, marching-tetrahedra mesh. Every view carries per-row poses from the pose pipeline."""
+"""Dense stage: rolling-shutter plane-sweep SGM on keyframes (native core), texture mask (noise-relative),
+multi-view consistency filter (a depth must agree with >= 2 neighbouring keyframes), TSDF fusion,
+marching-tetrahedra mesh. Every view carries per-row poses from the pose pipeline."""
 from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from . import native
@@ -54,6 +56,30 @@ def select_keyframes(pr, depth_med: float, min_ratio: float = 0.04) -> tuple[lis
     return [r for r in refs if r in sources], sources
 
 
+def image_noise(img: np.ndarray) -> float:
+    """Pixel noise sigma (grey levels): std of the 3x3 mean residual (8/9 of the pixel variance for white noise)
+    in 16x16 blocks, 10th percentile over blocks (texture raises a block's std, never lowers it), corrected for
+    the downward bias of that percentile with 256 samples per block."""
+    a = img.astype(np.float32)
+    res = a - cv2.blur(a, (3, 3))
+    b = 16
+    hb, wb = res.shape[0] // b, res.shape[1] // b
+    if hb == 0 or wb == 0:
+        return float(np.std(res)) / np.sqrt(8.0 / 9.0)
+    blocks = res[: hb * b, : wb * b].reshape(hb, b, wb, b).std(axis=(1, 3))
+    return float(np.percentile(blocks, 10)) / np.sqrt(8.0 / 9.0) / (1.0 - 1.2816 / np.sqrt(2.0 * b * b))
+
+
+def texture_mask(img: np.ndarray, k: int = 5, n_sigma: float = 3.0, grow: int = 4) -> np.ndarray:
+    """Pixels whose k x k intensity std exceeds n_sigma x the image noise, dilated by `grow` px. SGM fills
+    textureless areas (here the uniform background) from their surroundings; those depths are not measured."""
+    a = img.astype(np.float32)
+    mu = cv2.blur(a, (k, k))
+    std = np.sqrt(np.maximum(cv2.blur(a * a, (k, k)) - mu * mu, 0.0))
+    ok = (std >= n_sigma * max(image_noise(img), 0.5)).astype(np.uint8)
+    return cv2.dilate(ok, np.ones((2 * grow + 1, 2 * grow + 1), np.uint8)) > 0 if grow else ok > 0
+
+
 def depth_range(pr, i: int) -> tuple[float, float, float]:
     """Depth bounds from the sparse points in front of frame i (2nd-98th percentile, with margins)."""
     R, p = pr.R_wc[i], pr.p_wc[i]
@@ -65,7 +91,8 @@ def depth_range(pr, i: int) -> tuple[float, float, float]:
     return 0.8 * lo, med, 1.25 * hi
 
 
-def reconstruct(cap, pr, out: Path, voxel: float | None = None, num_depths: int = 96, log=print) -> dict:
+def reconstruct(cap, pr, out: Path, voxel: float | None = None, num_depths: int = 96, min_agree: int = 2,
+                log=print) -> dict:
     if not native.available():
         raise native.NativeUnavailable("dense stage needs the scan3d core library (set SCAN3D_LIB)")
     meds = [depth_range(pr, i)[1] for i in range(len(pr.p_wc))]
@@ -78,12 +105,16 @@ def reconstruct(cap, pr, out: Path, voxel: float | None = None, num_depths: int 
         views[r] = _view(pr, cap, r)
         srcs = [_view(pr, cap, k) for k in sources[r]]
         depths[r] = native.plane_sweep(views[r], srcs, num_depths=num_depths, depth_min=lo, depth_max=hi)
+        depths[r][~texture_mask(cap.frames[r].image)] = 0.0
+    # every map is checked against its neighbours' unfiltered depths, so the result does not depend on order
+    raw = {r: depths[r].copy() for r in refs}
     kept_total = 0
     for j, r in enumerate(refs):
         nb = [refs[k] for k in range(max(0, j - 2), min(len(refs), j + 3)) if k != j]
         if nb:
             kept_total += native.filter_consistency(views[r], depths[r], [views[k] for k in nb],
-                                                    [depths[k] for k in nb], rel_tol=0.01, min_agree=1)
+                                                    [raw[k] for k in nb], rel_tol=0.01,
+                                                    min_agree=min(min_agree, len(nb)))
     vox = voxel or float(np.clip(2.0 * depth_med / pr.intr.fx, 0.0015, 0.01))
     tsdf = native.Tsdf(vox, 4.0 * vox)
     pts = []

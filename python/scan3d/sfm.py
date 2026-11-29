@@ -350,30 +350,49 @@ def _lm(prob, x: np.ndarray, huber_px: float, max_iter: int, rtol: float = 1e-7)
     return x, {"iterations": it + 1, "cost": cost, "lambda": lam}
 
 
+# Outlier passes between BA solves: thresholds in units of the robust per-axis pixel sigma (median 2-D error /
+# 1.1774, the Rayleigh median), and the largest fraction of a track's observations that may exceed it before the
+# whole track is dropped.
+REJECT_K = (4.0, 3.0, 3.0)
+TRACK_OUTLIER_FRAC = 0.1
+
+
 def bundle_adjust(K, gyro, timing, tr: Tracks, P0, X0, t_d0=0.0, max_nfev=60, huber_px=1.5, outlier_px=4.0,
-                  rounds=2, b_g0=None, offset_fn=None) -> SfmResult:
-    """offset_fn(frame, row, t_d) -> (N, 3) displacement of each observation's camera centre from its frame
-    anchor (visual units), e.g. from the accelerometer (`scale.IntraFrameMotion`); None interpolates."""
+                  reject_k=REJECT_K, track_frac=TRACK_OUTLIER_FRAC, b_g0=None, offset_fn=None) -> SfmResult:
+    """Solve, then for each k in `reject_k`: drop observations whose 2-D error exceeds k robust sigmas and every
+    track with more than `track_frac` of its observations over that line, and solve again from the current
+    estimate. Dropping whole tracks matters: features on occluding contours and T-junctions slide over the surface
+    as the view changes, so no fixed point explains them. Per-observation rejection removes only their worst
+    observations, and the rest of such a track still pulls the solution, mainly the gyro bias: rotation and
+    translation trade off in an orbit (on the twin, 2.4 % of the tracks moved b_g by 0.014 rad/s, 1.4 deg of yaw
+    drift over 6 s). `outlier_px` only sets the reported inlier ratio and RMS.
+
+    offset_fn(frame, row, t_d) -> (N, 3) displacement of each observation's camera centre from its frame anchor
+    (visual units), e.g. from the accelerometer (`scale.IntraFrameMotion`); None interpolates."""
     bg0 = np.zeros(3) if b_g0 is None else np.asarray(b_g0, dtype=np.float64)
     x = np.r_[P0[1:].ravel(), X0.ravel(), bg0, t_d0]
+    scale_ref = float(np.linalg.norm(P0[-1]))
     info = {}
-    for rnd in range(rounds):
-        prob = _Problem(K, gyro, timing, tr, float(np.linalg.norm(P0[-1])), offset_fn, float(x[-1]))
+    for rnd in range(len(reject_k) + 1):
+        prob = _Problem(K, gyro, timing, tr, scale_ref, offset_fn, float(x[-1]))
         x, lm = _lm(prob, x, huber_px, max_nfev)
         uv, z = prob.project(x)
         err = np.linalg.norm(uv - tr.uv, axis=1)
         inl = (err < outlier_px) & (z > 0)
-        info[f"round{rnd}"] = {**lm, "inliers": float(inl.mean())}
-        if rnd == rounds - 1:
+        info[f"round{rnd}"] = {**lm, "inliers": float(inl.mean()), "tracks": int(tr.n_tracks)}
+        if rnd == len(reject_k):
             break
-        # drop outlier observations and tracks left with < 3 observations
+        sigma = float(np.median(err[z > 0])) / 1.1774 if np.any(z > 0) else outlier_px
+        bad = (err >= reject_k[rnd] * sigma) | (z <= 0)
+        n_obs = np.bincount(tr.track, minlength=tr.n_tracks)
+        frac = np.bincount(tr.track, bad.astype(np.float64), tr.n_tracks) / np.maximum(n_obs, 1)
         P, X, bg, td = prob.unpack(x)
-        tr_in = Tracks(tr.frame[inl], tr.track[inl], tr.uv[inl], tr.n_tracks)
-        keep = tr_in.lengths() >= 3
+        tr_in = Tracks(tr.frame[~bad], tr.track[~bad], tr.uv[~bad], tr.n_tracks)
+        keep = (frac <= track_frac) & (tr_in.lengths() >= 3)
+        info[f"round{rnd}"].update(sigma_px=sigma, threshold_px=reject_k[rnd] * sigma,
+                                   tracks_dropped=int(tr.n_tracks - keep.sum()))
         tr = tr_in.keep(keep)
-        X0 = X[keep]
-        P0 = P
-        x = np.r_[P[1:].ravel(), X0.ravel(), bg, td]
+        x = np.r_[P[1:].ravel(), X[keep].ravel(), bg, td]
     P, X, bg, td = prob.unpack(x)
     info["intra_frame"] = "imu" if offset_fn is not None else f"lagrange{INTERP_ORDER}"
     return SfmResult(P, X, bg, float(td), tr, float(np.sqrt(np.mean(err[inl] ** 2))), float(inl.mean()), info)

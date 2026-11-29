@@ -17,7 +17,10 @@ class GyroIntegrator:
         self.b0 = np.zeros(3) if b0 is None else np.asarray(b0, dtype=np.float64)
         w = np.asarray(omega_c, dtype=np.float64) - self.b0
         dt = np.diff(self.t)
-        self.theta = w[:-1] * dt[:, None]  # rotation increment over [t_k, t_k+1] (zero-order hold)
+        # Rotation increment over [t_k, t_k+1] from the mean of its end samples. Android samples are instantaneous
+        # rates; holding w[k] over the interval delays the attitude by half a sample period (1.25 ms at 400 Hz),
+        # which the camera-IMU offset t_d absorbed as a bias.
+        self.theta = 0.5 * (w[:-1] + w[1:]) * dt[:, None]
         steps = so3_exp(self.theta)
         R = np.empty((len(self.t), 3, 3))
         R[0] = np.eye(3)

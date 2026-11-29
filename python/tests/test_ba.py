@@ -7,6 +7,7 @@ from synth_scene import K, scene
 
 from scan3d.scale import IntraFrameMotion, _Bilinear, estimate_scale
 from scan3d.sfm import _Problem, bundle_adjust, linear_init, position_covariance, triangulate
+from scan3d.tracks import Tracks
 from scan3d.viba import _preintegrated, _VIProblem, vi_bundle_adjust
 
 
@@ -76,3 +77,26 @@ def test_vi_ba_recovers_scale_and_offset(synth):
     ate = np.sqrt(np.mean(np.sum((sc.s * sv.positions - metric_true) ** 2, 1)))
     assert ate < 2e-3, ate
     assert s_loose < 0.95, s_loose                       # negative control: interpolated rows bias it low
+
+
+def test_ba_rejects_sliding_tracks(synth):
+    """Tracks that drift across the image like features on occluding contours (4 px/s on 10 % of the tracks)
+    bend the gyro bias when kept (negative control); the track-level rejection drops exactly those tracks, and
+    the solution matches the clean one."""
+    gyro, timing, tr, *_ = synth
+    rng = np.random.default_rng(7)
+    sl = rng.choice(tr.n_tracks, 15, replace=False)
+    uv, t = tr.uv.copy(), timing.t_sensor_ns[tr.frame] * 1e-9
+    moved = np.isin(tr.track, sl)
+    for k in sl:
+        s = tr.track == k
+        uv[s, 0] += 4.0 * (t[s] - t[s].mean())
+    trs = Tracks(tr.frame, tr.track, uv, tr.n_tracks)
+    P0, X0, _ = linear_init(K, gyro, timing, trs, 0.0)
+    kept = bundle_adjust(K, gyro, timing, trs, P0, X0, 0.0, reject_k=())
+    rej = bundle_adjust(K, gyro, timing, trs, P0, X0, 0.0)
+    assert np.linalg.norm(kept.b_g) > 5e-4, kept.b_g      # true bias is 0
+    assert np.linalg.norm(rej.b_g) < 2e-4, rej.b_g
+    assert rej.tracks.n_tracks == tr.n_tracks - len(sl), rej.info
+    key = lambda f, u: set(zip(f.tolist(), np.round(u, 6).ravel().tolist()[::2]))   # (frame, u) of observations
+    assert not key(rej.tracks.frame, rej.tracks.uv) & key(tr.frame[moved], uv[moved])
