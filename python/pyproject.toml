@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "android-3dscan"
+version = "0.1.0"
+description = "Host tools for android-3dscan: capture I/O, visual-inertial reconstruction, dense fusion, evaluation and the sim3d twin app"
+readme = "../README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10", "opencv-python-headless>=4.8"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "mcap>=1.1"]
+twin = ["sim3d"]
+
+[project.scripts]
+scan3d = "scan3d.cli:main"
+
+[project.entry-points."sim3d.twin.apps"]
+"io.github.foadsf.scan3d" = "scan3d.twin_app:ScanApp"
+
+[tool.setuptools]
+packages = ["scan3d"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["twin: needs a running sim3d twin and adb", "slow: takes more than a minute"]
+
+[tool.ruff]
+line-length = 120
