@@ -19,11 +19,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc
           ls /usr/share/vulkan/icd.d/
-      - name: SPIR-V header is up to date
-        run: |
-          glslc --version
-          python3 core/vulkan/compile_shaders.py
-          git diff --exit-code -- core/vulkan/census5x5_spv.h
+      - name: SPIR-V header matches the shader source
+        run: python3 core/vulkan/compile_shaders.py --check
       - name: Configure
         run: cmake -S core -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSCAN3D_VULKAN=ON
       - name: Build
@@ -42,3 +39,16 @@ jobs:
           grep -q 'FAIL: 1 total mismatches' ctest.log
           ./build/vulkan/test_vk_census --selftest | tee selftest.json
           grep -q '"parity":"pass"' selftest.json
+      - name: Regenerate SPIR-V with this runner's glslc and re-test (different glslc, same results)
+        run: |
+          glslc --version
+          python3 core/vulkan/compile_shaders.py
+          git diff --stat -- core/vulkan/census5x5_spv.h || true
+          cmake -S core -B build2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSCAN3D_VULKAN=ON
+          cmake --build build2
+          ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD"
+          ctest --test-dir build2 --output-on-failure -V 2>&1 | tee ctest2.log
+          test "${PIPESTATUS[0]}" -eq 0
+          ! grep -Eqi 'skipped|SKIP:|Not Run' ctest2.log
+          grep -q 'device: llvmpipe' ctest2.log
