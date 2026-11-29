@@ -1,0 +1,227 @@
+package io.github.foadsf.scan3d;
+
+import android.annotation.SuppressLint;
+import android.graphics.ImageFormat;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
+import android.media.ImageReader;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Range;
+import android.util.Size;
+
+import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** One camera streaming YUV_420_888 into a FramePairer, with AE/AF converged and locked when the device can. */
+final class CameraCapture {
+    private final CameraManager cm;
+    private final String cameraId;
+    private final CameraCharacteristics chars;
+    private final Size size;
+    private final Range<Integer> fpsRange;
+    private final HandlerThread thread = new HandlerThread("scan3d-camera");
+    private Handler handler;
+    private ImageReader reader;
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+    private CaptureRequest.Builder builder;
+    private FramePairer pairer;
+    private volatile String failure;
+    private volatile Integer aeState, afState;
+    private volatile boolean aeLockSeen;
+    private volatile int results;
+    boolean aeLocked, afLocked;
+
+    CameraCapture(CameraManager cm, String cameraId, int reqW, int reqH, int fps) throws CameraAccessException {
+        this.cm = cm;
+        this.cameraId = cameraId;
+        this.chars = cm.getCameraCharacteristics(cameraId);
+        this.size = nearest(DeviceInfo.yuvSizeArray(chars), reqW, reqH);
+        this.fpsRange = pickFps(chars, fps);
+    }
+
+    Size size() {
+        return size;
+    }
+
+    Range<Integer> fpsRange() {
+        return fpsRange;
+    }
+
+    FramePairer pairer() {
+        return pairer;
+    }
+
+    CameraCharacteristics characteristics() {
+        return chars;
+    }
+
+    static Size nearest(Size[] sizes, int w, int h) {
+        Size best = null;
+        long bestScore = Long.MAX_VALUE;
+        for (Size s : sizes) {
+            long score = Math.abs(s.getWidth() - w) + Math.abs(s.getHeight() - h);
+            if (score < bestScore) {
+                bestScore = score;
+                best = s;
+            }
+        }
+        return best != null ? best : new Size(w, h);
+    }
+
+    static Range<Integer> pickFps(CameraCharacteristics c, int fps) {
+        Range<Integer>[] all = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        Range<Integer> best = null;
+        if (all != null) {
+            for (Range<Integer> r : all) {
+                if (best == null || Math.abs(r.getUpper() - fps) < Math.abs(best.getUpper() - fps)
+                        || (r.getUpper().equals(best.getUpper()) && r.getUpper() - r.getLower() < best.getUpper() - best.getLower())) {
+                    best = r;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Opens the camera and starts the (unlocked, auto-exposure) repeating request. Throws on any failure. */
+    @SuppressLint("MissingPermission")
+    void open() throws Exception {
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        pairer = new FramePairer(chars, size.getWidth(), size.getHeight());
+        reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 8);
+        reader.setOnImageAvailableListener(pairer, handler);
+        CountDownLatch opened = new CountDownLatch(1);
+        cm.openCamera(cameraId, new CameraDevice.StateCallback() {
+            @Override public void onOpened(CameraDevice d) { camera = d; opened.countDown(); }
+            @Override public void onDisconnected(CameraDevice d) { failure = "camera disconnected"; d.close(); opened.countDown(); }
+            @Override public void onError(CameraDevice d, int e) { failure = "camera error " + e; d.close(); opened.countDown(); }
+        }, handler);
+        if (!opened.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("camera open timed out");
+        if (camera == null) throw new IllegalStateException(failure != null ? failure : "camera not opened");
+        CountDownLatch configured = new CountDownLatch(1);
+        camera.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
+            @Override public void onConfigured(CameraCaptureSession s) { session = s; configured.countDown(); }
+            @Override public void onConfigureFailed(CameraCaptureSession s) { failure = "session configuration failed"; configured.countDown(); }
+        }, handler);
+        if (!configured.await(10, TimeUnit.SECONDS) || session == null) {
+            throw new IllegalStateException(failure != null ? failure : "capture session timed out");
+        }
+        builder = baseRequest();
+        session.setRepeatingRequest(builder.build(), callback, handler);
+    }
+
+    private final CameraCaptureSession.CaptureCallback callback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req, TotalCaptureResult r) {
+            aeState = r.get(CaptureResult.CONTROL_AE_STATE);
+            afState = r.get(CaptureResult.CONTROL_AF_STATE);
+            aeLockSeen = Boolean.TRUE.equals(r.get(CaptureResult.CONTROL_AE_LOCK));
+            results++;
+            pairer.onResult(r);
+        }
+    };
+
+    private CaptureRequest.Builder baseRequest() throws CameraAccessException {
+        CaptureRequest.Builder b = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+        b.addTarget(reader.getSurface());
+        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+        if (fpsRange != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+        if (supportsAf()) b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        setIfSupported(b, CaptureRequest.NOISE_REDUCTION_MODE, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF);
+        setIfSupported(b, CaptureRequest.EDGE_MODE, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_OFF);
+        setIfSupported(b, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+        setIfSupported(b, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        if (Build.VERSION.SDK_INT >= 33) {
+            setIfSupported(b, CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES,
+                    CaptureRequest.STATISTICS_OIS_DATA_MODE_ON);
+        }
+        return b;
+    }
+
+    private void setIfSupported(CaptureRequest.Builder b, CaptureRequest.Key<Integer> key,
+                                    CameraCharacteristics.Key<int[]> avail, int value) {
+        int[] modes = chars.get(avail);
+        if (modes == null) return;
+        for (int m : modes) {
+            if (m == value) {
+                b.set(key, value);
+                return;
+            }
+        }
+    }
+
+    private boolean supportsAf() {
+        Float minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+        int[] modes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        if (minFocus == null || minFocus <= 0 || modes == null) return false;
+        for (int m : modes) if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) return true;
+        return false;
+    }
+
+    /** Lets AE/AF converge, then locks what the device allows. Sets aeLocked / afLocked. */
+    void convergeAndLock() throws Exception {
+        long t0 = System.nanoTime();
+        while (elapsedMs(t0) < 3000 && !(elapsedMs(t0) > 600 && results >= 5 && aeSettled())) Thread.sleep(20);
+        Boolean lockAvail = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE);
+        if (Boolean.TRUE.equals(lockAvail)) builder.set(CaptureRequest.CONTROL_AE_LOCK, true);
+        boolean af = supportsAf();
+        if (af) {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            session.capture(builder.build(), callback, handler);
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+        }
+        session.setRepeatingRequest(builder.build(), callback, handler);
+        t0 = System.nanoTime();
+        while (elapsedMs(t0) < 2500 && !(elapsedMs(t0) > 200 && (!af || afIsLocked()) && (!Boolean.TRUE.equals(lockAvail) || aeLockSeen))) {
+            Thread.sleep(20);
+        }
+        aeLocked = Boolean.TRUE.equals(lockAvail) && aeLockSeen;
+        afLocked = af && afIsLocked();
+    }
+
+    private boolean aeSettled() {
+        Integer s = aeState;
+        return s == null || s == CaptureResult.CONTROL_AE_STATE_CONVERGED || s == CaptureResult.CONTROL_AE_STATE_LOCKED;
+    }
+
+    private boolean afIsLocked() {
+        Integer s = afState;
+        return s != null && (s == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                || s == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED);
+    }
+
+    private static long elapsedMs(long t0) {
+        return (System.nanoTime() - t0) / 1_000_000L;
+    }
+
+    void close() {
+        if (pairer != null) pairer.setRecording(false);
+        try {
+            if (session != null) {
+                session.stopRepeating();
+                session.abortCaptures();
+            }
+        } catch (CameraAccessException | IllegalStateException ignored) {
+            // device already gone: closing below is all that is left to do
+        }
+        if (session != null) session.close();
+        if (camera != null) camera.close();
+        if (pairer != null) pairer.release();
+        if (reader != null) reader.close();
+        thread.quitSafely();
+    }
+}

@@ -1,0 +1,64 @@
+#!/bin/sh
+# Runs on the CI host against a booted emulator/device: install the APK, then selftest, probe and (API >= 24)
+# a short scan, polling report_<run>.json written by the app. Usage: emulator_test.sh <apk> [out-dir]
+# Reports live in the app's external files dir, which adb (shell uid) can read on every API we test; if a future
+# API hides it, the app also logs "report <path> status=<s>" to logcat (tag Scan3D).
+set -eu
+
+APK=$1
+OUT=${2:-ci-out}
+PKG=io.github.foadsf.scan3d
+DIR=/sdcard/Android/data/$PKG/files
+mkdir -p "$OUT"
+
+API=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+echo "== API $API"
+adb install -r "$APK"
+if [ "$API" -ge 23 ]; then adb shell pm grant "$PKG" android.permission.CAMERA; fi
+adb shell input keyevent 82 || true
+adb shell wm dismiss-keyguard 2>/dev/null || true
+
+# start_action <action> <run_id> [am extras...]; waits for the report and leaves it in $OUT/report_<run>.json
+run_action() {
+  action=$1; run=$2; shift 2
+  adb shell am start -W -n "$PKG/.ScanActivity" --es action "$action" --es run_id "$run" "$@"
+  i=0
+  while [ "$i" -lt 120 ]; do
+    if adb shell "test -f $DIR/report_$run.json && cat $DIR/report_$run.json" | tr -d '\r' > "$OUT/report_$run.json" \
+       && grep -q '"status"' "$OUT/report_$run.json"; then
+      cat "$OUT/report_$run.json"
+      return 0
+    fi
+    i=$((i + 1)); sleep 1
+  done
+  echo "timeout waiting for report_$run.json"; adb logcat -d -s Scan3D AndroidRuntime:E | tail -50
+  return 1
+}
+
+# check <report> <python expression over d>
+check() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("schema") == "scan3d.report/1", d
+assert d["status"] == "ok", d.get("errors")
+assert eval(sys.argv[2]), (sys.argv[2], d)
+print("check ok:", sys.argv[2])
+PY
+}
+
+run_action selftest "st$API"
+check "$OUT/report_st$API.json" 'd["action"] == "selftest" and d["native"]["capture_bytes"] > 0'
+
+run_action probe "pr$API"
+check "$OUT/report_pr$API.json" 'd["action"] == "probe" and "cameras" in d["device"] and len(d["device"]["sensors"]) >= 0'
+
+if [ "$API" -ge 24 ]; then
+  run_action scan "sc$API" --ei duration_ms 3000 --ei width 640 --ei height 480 --ei fps 15
+  check "$OUT/report_sc$API.json" 'd["action"] == "scan" and d["frames"] > 0 and d["sensor_events"] >= 0'
+  adb pull "$DIR/scan_sc$API.mcap" "$OUT/scan_sc$API.mcap" || adb exec-out "cat $DIR/scan_sc$API.mcap" > "$OUT/scan_sc$API.mcap"
+  ls -l "$OUT/scan_sc$API.mcap"
+  scan3d inspect "$OUT/scan_sc$API.mcap"
+else
+  echo "scan skipped on API $API (< 24)"
+fi

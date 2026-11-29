@@ -1,0 +1,58 @@
+package io.github.foadsf.scan3d;
+
+import android.content.Intent;
+import android.os.Bundle;
+
+/** Intent extras of the scan actions (same names as python/scan3d/twin_app.py). */
+final class ScanParams {
+    final String action;
+    final String runId;
+    final int durationMs;
+    final int width;
+    final int height;
+    final int fps;
+    final String camera; // null = first back camera
+
+    ScanParams(String action, String runId, int durationMs, int width, int height, int fps, String camera) {
+        this.action = action;
+        this.runId = runId;
+        this.durationMs = durationMs;
+        this.width = width;
+        this.height = height;
+        this.fps = fps;
+        this.camera = camera;
+    }
+
+    static ScanParams fromIntent(Intent intent) {
+        Bundle ex = intent == null ? null : intent.getExtras();
+        String action = str(ex, "action", "ui");
+        String runId = str(ex, "run_id", null);
+        if (runId == null || runId.isEmpty()) {
+            runId = new java.text.SimpleDateFormat("HHmmss", java.util.Locale.US).format(new java.util.Date());
+        }
+        return new ScanParams(action, sanitize(runId), clamp(ex, "duration_ms", 1000, 600000, 6000),
+                clamp(ex, "width", 16, 8192, 1280), clamp(ex, "height", 16, 8192, 720),
+                clamp(ex, "fps", 1, 240, 30), str(ex, "camera", null));
+    }
+
+    /** Run ids become file names: keep them to a safe alphabet. */
+    static String sanitize(String s) {
+        return s.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    private static String str(Bundle b, String key, String def) {
+        Object v = b == null ? null : b.get(key);
+        return v == null ? def : String.valueOf(v);
+    }
+
+    private static int clamp(Bundle b, String key, int lo, int hi, int def) {
+        Object v = b == null ? null : b.get(key);
+        if (v == null) return def;
+        try {
+            int n = v instanceof Number ? ((Number) v).intValue() : Integer.parseInt(String.valueOf(v).trim());
+            return Math.min(Math.max(n, lo), hi);
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+}
