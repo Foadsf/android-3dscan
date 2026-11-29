@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs on the CI host against a booted emulator/device: install the APK, then selftest, probe and (API >= 24)
 # a short scan, polling report_<run>.json written by the app. Usage: emulator_test.sh <apk> [out-dir]
-# Reports live in the app's external files dir, which adb (shell uid) can read on every API we test; if a future
-# API hides it, the app also logs "report <path> status=<s>" to logcat (tag Scan3D).
+# Reports live in the app's external files dir (internal files dir when no external storage is mounted); the app
+# also logs "report <path> status=<s>" to logcat (tag Scan3D).
 set -eu
 
 APK=$1
@@ -18,13 +18,19 @@ if [ "$API" -ge 23 ]; then adb shell pm grant "$PKG" android.permission.CAMERA; 
 adb shell input keyevent 82 || true
 adb shell wm dismiss-keyguard 2>/dev/null || true
 
+# app_cat <file>: the app writes to its external files dir, or to its internal files dir when no external
+# storage is mounted (e.g. the API 21 emulator image); the debug APK is debuggable, so run-as can read the latter.
+app_cat() {
+  adb exec-out "if [ -f $DIR/$1 ]; then cat $DIR/$1; else run-as $PKG cat files/$1; fi" 2>/dev/null
+}
+
 # start_action <action> <run_id> [am extras...]; waits for the report and leaves it in $OUT/report_<run>.json
 run_action() {
   action=$1; run=$2; shift 2
   adb shell am start -W -n "$PKG/.ScanActivity" --es action "$action" --es run_id "$run" "$@"
   i=0
   while [ "$i" -lt 120 ]; do
-    if adb shell "test -f $DIR/report_$run.json && cat $DIR/report_$run.json" | tr -d '\r' > "$OUT/report_$run.json" \
+    if app_cat "report_$run.json" | tr -d '\r' > "$OUT/report_$run.json" \
        && grep -q '"status"' "$OUT/report_$run.json"; then
       cat "$OUT/report_$run.json"
       return 0
@@ -56,7 +62,7 @@ check "$OUT/report_pr$API.json" 'd["action"] == "probe" and "cameras" in d["devi
 if [ "$API" -ge 24 ]; then
   run_action scan "sc$API" --ei duration_ms 3000 --ei width 640 --ei height 480 --ei fps 15
   check "$OUT/report_sc$API.json" 'd["action"] == "scan" and d["frames"] > 0 and d["sensor_events"] >= 0'
-  adb pull "$DIR/scan_sc$API.mcap" "$OUT/scan_sc$API.mcap" || adb exec-out "cat $DIR/scan_sc$API.mcap" > "$OUT/scan_sc$API.mcap"
+  adb pull "$DIR/scan_sc$API.mcap" "$OUT/scan_sc$API.mcap" || app_cat "scan_sc$API.mcap" > "$OUT/scan_sc$API.mcap"
   ls -l "$OUT/scan_sc$API.mcap"
   scan3d inspect "$OUT/scan_sc$API.mcap"
 else
