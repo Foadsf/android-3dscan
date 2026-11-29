@@ -1,0 +1,70 @@
+name: lean
+
+on:
+  push:
+    paths:
+      - 'lean/**'
+      - '.github/workflows/lean.yml'
+  pull_request:
+    paths:
+      - 'lean/**'
+      - '.github/workflows/lean.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: lean
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install elan and the pinned Lean toolchain
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean-toolchain)"
+          lean --version
+          lake --version
+
+      - name: Forbid placeholder proofs and new axioms
+        run: |
+          if grep -rnE --include='*.lean' --exclude-dir=.lake \
+              '(^|[^A-Za-z0-9_])(sorry|admit|native_decide)([^A-Za-z0-9_]|$)|^[[:space:]]*(private[[:space:]]+|protected[[:space:]]+)?axiom([^A-Za-z0-9_]|$)' .; then
+            echo "::error::forbidden construct found (sorry, admit, native_decide or axiom)"
+            exit 1
+          fi
+          echo "no forbidden constructs"
+
+      - name: Build
+        run: lake build
+
+      - name: Axiom audit
+        run: |
+          lake env lean AxiomsCheck.lean 2>&1 | tee axioms.log
+          if grep -q 'sorryAx' axioms.log; then
+            echo "::error::a theorem depends on sorryAx"; exit 1
+          fi
+          if grep -qE 'error' axioms.log; then
+            echo "::error::axiom check reported an error"; exit 1
+          fi
+          expected="$(grep -c '^#print axioms' AxiomsCheck.lean)"
+          reported="$(grep -cE "^'[^']+' (depends on axioms|does not depend on any axioms)" axioms.log)"
+          echo "theorems printed: $reported / $expected"
+          if [ "$expected" -lt 1 ] || [ "$reported" -ne "$expected" ]; then
+            echo "::error::axiom report incomplete"; exit 1
+          fi
+          extras="$(grep -oE 'depends on axioms: \[[^]]*\]' axioms.log \
+            | sed -e 's/.*\[//' -e 's/\]//' | tr ',' '\n' | tr -d ' ' \
+            | grep -vE '^(propext|Quot\.sound|Classical\.choice)?$' | sort -u || true)"
+          if [ -n "$extras" ]; then
+            echo "::error::non-standard axioms used: $extras"; exit 1
+          fi
+          echo "all theorems use only propext / Quot.sound / Classical.choice (or none)"
