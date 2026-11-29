@@ -70,7 +70,8 @@ def run_e2e(a) -> int:
     summary = recon(out / "scan.mcap", out / "recon", a.profile)
     ev = evaluate_dir(out / "recon", out / "gt.npz")
     result = {"schema": "scan3d.e2e/1", "sim3d_twin": rep.get("sim3d_twin", True), "run_id": a.run_id,
-              "params": {"duration_ms": a.duration_ms, "width": a.width, "height": a.height, "fps": a.fps, "seed": a.seed},
+              "params": {"duration_ms": a.duration_ms, "width": a.width, "height": a.height, "fps": a.fps,
+                         "seed": a.seed},
               "recon_wall_s": round(time.time() - t0, 1), "recon": summary, **ev}
     (out / "e2e.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(ev, indent=2))

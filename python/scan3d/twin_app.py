@@ -4,10 +4,12 @@ Same intents, file names and report fields as android/app (ScanActivity):
 
     am start -n io.github.foadsf.scan3d/.ScanActivity --es action scan --es run_id R [--ei duration_ms 6000] \
         [--ei width 320 --ei height 240] [--ei fps 30] [--ei orbit_ms 20000] [--es camera 0] [--ei t_d_us 3000] \
-        [--ei seed 7]
+        [--ei seed 7] [--ei render_workers 0]
 
 Defaults match the app except the size: the app records 1280x720, the twin renders 320x240 by default because
-its CPU ray tracer costs ~3 s per frame at that size (see docs/SPEC_DEVIATIONS.md).
+its CPU ray tracer costs ~3 s per frame per core at that size (see docs/SPEC_DEVIATIONS.md). Frames are
+independent, so they render in worker processes (`render_workers`, 0 = all cores but two; output is identical
+to serial rendering because each frame's noise is seeded by its index).
 
 writes ``files/scan_<run>.mcap`` and ``files/report_<run>.json`` (schema scan3d.report/1). The frames and IMU
 come from sim3d's physics: a handheld helical orbit with tremor, a rolling-shutter ray-traced camera, CMOS
@@ -60,7 +62,7 @@ def scan_params(ex: dict[str, Any]) -> dict[str, Any]:
             "orbit_s": _clamp(ex.get("orbit_ms"), 2000, 120000, 20000) / 1000.0,
             "t_d_s": _clamp(ex.get("t_d_us"), -20000, 20000, 3000) * 1e-6, "seed": _clamp(ex.get("seed"), 0, 2**31, 7),
             "scene": str(ex.get("scene", "calibration_stage")), "rolling_shutter_s": 0.024, "exposure_s": 0.004,
-            "imu_rate_hz": 400.0}
+            "imu_rate_hz": 400.0, "render_workers": _clamp(ex.get("render_workers"), 0, 64, 0)}
 
 
 def build_sim(p: dict[str, Any]):
@@ -102,7 +104,8 @@ def device_json(app: Any, p: dict[str, Any]) -> dict[str, Any]:
             "cameras": {p["camera"]: {
                 "facing": {0: "front", 1: "back", 2: "external"}.get(chars.get("android.lens.facing", 1), "back"),
                 "sensor_orientation": chars.get("android.sensor.orientation", 90),
-                "timestamp_source": "REALTIME" if chars.get("android.sensor.info.timestampSource", 1) == 1 else "UNKNOWN",
+                "timestamp_source": ("REALTIME" if chars.get("android.sensor.info.timestampSource", 1) == 1
+                                     else "UNKNOWN"),
                 "physical_size_mm": chars.get("android.sensor.info.physicalSize"),
                 "pixel_array": chars.get("android.sensor.info.pixelArraySize"),
                 "active_array": chars.get("android.sensor.info.activeArraySize"),
@@ -114,10 +117,41 @@ def device_json(app: Any, p: dict[str, Any]) -> dict[str, Any]:
                         {"type": TYPE_ACCELEROMETER, "name": "twin accelerometer", "rate_hz": p["imu_rate_hz"]}]}
 
 
+_WORKER: dict[str, Any] = {}
+
+
+def _render_one(cfg, cam, renderer, i: int, t: float):
+    from sim3d.sensors import apply_cmos_and_optics
+    from sim3d.trajectory import OisOscillator, OisSpec
+    fr = renderer.render_camera_stream(cam, np.array([t]), OisOscillator(OisSpec(enabled=False), dt=0.001))[0]
+    rgb = apply_cmos_and_optics(fr.rgb_linear.reshape(cam.height, cam.width, 3), cam, cfg.faults,
+                                cfg.master_seed, i)
+    gray = np.clip(np.round(rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114), 0, 255)
+    return float(fr.t_true_s), gray.astype(np.uint8), fr.depth_m
+
+
+def _worker_init(p: dict[str, Any]) -> None:
+    cfg, cam, _traj, _mesh, renderer = build_sim(p)
+    _WORKER.update(cfg=cfg, cam=cam, renderer=renderer)
+
+
+def _worker_frames(job: tuple[list[int], list[float]]):
+    w = _WORKER
+    return [(i, *_render_one(w["cfg"], w["cam"], w["renderer"], i, t)) for i, t in zip(*job)]
+
+
+def render_workers(p: dict[str, Any], n_frames: int) -> int:
+    """Worker processes for rendering: the `render_workers` extra, else all cores but two (frames are independent
+    and each is seeded by its index, so the result does not depend on the count)."""
+    import os
+    req = p.get("render_workers", 0)
+    k = req if req > 0 else max(1, (os.cpu_count() or 1) - 2)
+    return max(1, min(k, n_frames // 4 or 1))
+
+
 def render_scan(p: dict[str, Any], stop=lambda: False):
     """Render frames and IMU. Returns (cam, frames [(t_true_s, gray, depth)], imu dict, traj, mesh)."""
-    from sim3d.sensors import apply_cmos_and_optics, synthesize_imu
-    from sim3d.trajectory import OisOscillator, OisSpec
+    from sim3d.sensors import synthesize_imu
 
     cfg, cam, traj, mesh, renderer = build_sim(p)
     t0 = traj.t_start + 0.3
@@ -127,15 +161,25 @@ def render_scan(p: dict[str, Any], stop=lambda: False):
     t_imu = np.asarray(imu["t_ns"]) * 1e-9
     keep = (t_imu >= times[0] - 0.25) & (t_imu <= times[-1] + 0.25)  # sensors run only while scanning
     imu = {k: (np.asarray(v)[keep] if np.ndim(v) and len(v) == len(t_imu) else v) for k, v in imu.items()}
-    frames = []
-    for i, t in enumerate(times):
-        if stop():
-            return None
-        fr = renderer.render_camera_stream(cam, np.array([t]), OisOscillator(OisSpec(enabled=False), dt=0.001))[0]
-        rgb = apply_cmos_and_optics(fr.rgb_linear.reshape(cam.height, cam.width, 3), cam, cfg.faults,
-                                    cfg.master_seed, i)
-        gray = np.clip(np.round(rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114), 0, 255)
-        frames.append((float(fr.t_true_s), gray.astype(np.uint8), fr.depth_m))
+    workers = render_workers(p, n)
+    frames: list[Any] = [None] * n
+    if workers == 1:
+        for i, t in enumerate(times):
+            if stop():
+                return None
+            frames[i] = _render_one(cfg, cam, renderer, i, float(t))
+        return cam, frames, imu, traj, mesh
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    jobs = [(list(range(k, min(k + 4, n))), [float(t) for t in times[k:k + 4]]) for k in range(0, n, 4)]
+    with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=(p,)) as ex:
+        futs = [ex.submit(_worker_frames, j) for j in jobs]
+        for f in as_completed(futs):
+            if stop():
+                for g in futs:
+                    g.cancel()
+                return None
+            for i, *fr in f.result():
+                frames[i] = tuple(fr)
     return cam, frames, imu, traj, mesh
 
 

@@ -40,9 +40,10 @@ phone (android/)                          host (python/ + core/)
 2. **Gyro attitude**: integrate the uncalibrated gyro in the camera frame (`R_dc` from `SENSOR_ORIENTATION` and `LENS_FACING`), with a first-order bias correction so BA can refine `b_g` without re-integrating.
 3. **Tracks**: Shi–Tomasi corners and pyramidal KLT, predicted by the gyro rotation between frames, with forward-backward checks.
 4. **Linear initialisation**: with rotations known, `[d]× (X − p(t)) = 0` is linear in camera positions and points. Points are eliminated (Schur complement) and the smallest eigenvector of the translation-invariant system gives the positions; robust IRLS on top.
-5. **Bundle adjustment**: per-row rolling-shutter poses (gyro rotation at the row time, cubic Lagrange interpolation of the anchor positions), Huber loss, over positions, points, gyro bias and camera-IMU offset `t_d`.
-6. **Scale and gravity**: accelerometer preintegration between frame anchors against the visual trajectory. The visual positions are modelled as noisy measurements of a free trajectory (maximum likelihood with variance-component estimation), then `|g|` is fixed to 9.80665.
-7. **Dense**: keyframes, plane sweep with rolling-shutter row poses (Census 5×5 cost, 8-path semi-global aggregation over depth labels), multi-view consistency filter, TSDF fusion, mesh.
+5. **Bundle adjustment** (`sfm.py`): per-row rolling-shutter poses (gyro rotation at the row time, linear interpolation of the anchor positions), Levenberg–Marquardt with Huber IRLS and Schur elimination of the points, over positions, points, gyro bias and camera-IMU offset `t_d`.
+6. **Loosely coupled scale** (`scale.py`): accelerometer preintegration between frame anchors against the visual trajectory. The visual positions are modelled as noisy measurements of a free trajectory (maximum likelihood with variance-component estimation), with `|g|` constrained to 9.80665. This is only the initial value for step 7: interpolated rows cannot follow hand tremor, so these positions understate the scale.
+7. **Visual-inertial BA** (`viba.py`): one Levenberg–Marquardt problem over positions, points, `b_g`, `t_d`, scale, velocities, gravity and accelerometer bias. A row's camera centre is its frame anchor plus the accelerometer-integrated displacement within the frame (exact in scale and velocity); the inertial rows are whitened with the noise density measured from the accelerometer stream. Reports the scale's posterior standard deviation.
+8. **Dense**: keyframes, plane sweep with rolling-shutter row poses (Census 5×5 cost, 8-path semi-global aggregation over depth labels), multi-view consistency filter, TSDF fusion, mesh.
 
 ## Testing layers
 
@@ -50,7 +51,7 @@ phone (android/)                          host (python/ + core/)
 |---|---|---|
 | Core unit tests | `core/tests` (ctest, 3 OSes) | encoding, MCAP structure, Census, plane sweep and TSDF on synthetic scenes |
 | Vulkan parity | `vulkan.yml` on lavapipe | GPU and CPU Census agree bit for bit; a broken shader is detected |
-| Python | `python/tests` | capture I/O byte-identical to C++, pipeline pieces on synthetic data |
+| Python | `python/tests` | capture I/O byte-identical to C++; scale estimator unbiased and calibrated over seeds; BA Jacobians against finite differences; VI-BA recovering scale and `t_d` on a synthetic rolling-shutter capture where the loosely coupled scale is biased (negative control) |
 | Twin end-to-end | `scan3d twin-e2e` against sim3d's SM-N950F twin over real adb | the APK installs, the intent contract works, the capture reconstructs and passes the gates in [UNITS.md](UNITS.md) |
 | Emulators | `android.yml` (API 21–35) | the APK installs and runs probe/selftest/scan on each Android version |
 | Lean | `lean.yml` | the algebra is proved, with no `sorry` and no non-standard axioms |

@@ -14,9 +14,11 @@ from .capture import (TYPE_ACCELEROMETER, TYPE_ACCELEROMETER_UNCALIBRATED, TYPE_
                       TYPE_GYROSCOPE_UNCALIBRATED, Capture, load_capture)
 from .geom import Intrinsics, camera_rotation, load_profile, resolve_intrinsics
 from .imu import GyroIntegrator
-from .scale import ScaleResult, estimate_scale, gravity_alignment
-from .sfm import FrameTiming, SfmResult, bundle_adjust, interp_pos, interp_weights, linear_init
+from .scale import IntraFrameMotion, ScaleResult, estimate_scale, gravity_alignment
+from .sfm import (FrameTiming, SfmResult, bundle_adjust, interp_pos, interp_weights, linear_init,
+                  position_covariance)
 from .tracks import track_frames
+from .viba import vi_bundle_adjust
 
 
 @dataclass
@@ -33,14 +35,18 @@ class PoseResult:
     p_wc: np.ndarray               # (n, 3) metres
     points_w: np.ndarray           # sparse points (metres, aligned world)
     info: dict = field(default_factory=dict)
+    intra: IntraFrameMotion | None = None  # accelerometer intra-frame motion (None: interpolate anchors)
 
     def pose_at_rows(self, frame: int, rows: np.ndarray, t_d: float | None = None):
         """Camera-to-world rotation and centre for image rows of one frame (rolling shutter)."""
         td = self.sfm.t_d if t_d is None else t_d
-        t = self.timing.row_times(self.gyro, np.full(len(rows), frame), rows.astype(np.float64), td)
+        fr = np.full(len(rows), frame)
+        t = self.timing.row_times(self.gyro, fr, rows.astype(np.float64), td)
         R = self.R_align @ self.gyro.rotation_s(t, self.sfm.b_g)
+        if self.intra is not None:
+            return R, self.p_wc[frame] + self.intra.metric(fr, rows, td) @ self.R_align.T
         anchors = self.timing.anchors(self.gyro, td)
-        p = interp_pos(self.p_wc, *interp_weights(anchors, t, np.full(len(rows), frame)))
+        p = interp_pos(self.p_wc, *interp_weights(anchors, t, fr))
         return R, p
 
 
@@ -63,7 +69,7 @@ def frame_timing(cap: Capture) -> FrameTiming:
 
 
 def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, max_features: int = 400,
-                   t_d0: float = 0.0, log=print) -> PoseResult:
+                   t_d0: float = 0.0, vi_outer: int = 3, log=print) -> PoseResult:
     camera_id = camera_id or cap.frames[0].camera_id
     cap.frames = [f for f in cap.frames if f.camera_id == camera_id]
     if len(cap.frames) < 5:
@@ -84,18 +90,32 @@ def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, ma
     sfm = bundle_adjust(K, gyro, timing, tr, P0, X0, t_d0)
     log(f"BA: rms {sfm.rms_px:.3f} px, inliers {sfm.inlier_ratio:.3f}, t_d {sfm.t_d * 1e3:.3f} ms, "
         f"b_g {np.round(sfm.b_g, 5).tolist()}")
+    # Loosely coupled scale (initial values), then the tightly coupled visual-inertial BA: interpolating 30 Hz
+    # anchors cannot follow hand tremor, so the visual-only positions are biased where the scale lives (viba.py).
     anchor_s = timing.anchors(gyro, sfm.t_d)
     anchor_ns = (gyro.t0_ns + np.round(anchor_s * 1e9)).astype(np.int64)
-    sc = estimate_scale(sfm.positions, anchor_ns, gyro, ta, fa, sfm.b_g)
-    log(f"scale: s {sc.s:.4f} (linear {sc.linear_s:.4f}, |g| linear {sc.g_norm_linear:.3f}), "
-        f"b_a {np.round(sc.b_a, 3).tolist()}, residual {sc.residual_rms_m * 1e3:.2f} mm")
+    cov = position_covariance(K, gyro, timing, sfm)
+    sc0 = estimate_scale(sfm.positions, anchor_ns, gyro, ta, fa, sfm.b_g, cov_p=cov)
+    log(f"scale (loose): s {sc0.s:.4f} (naive {sc0.linear_s:.4f}), sigma_acc {sc0.sigma_acc:.5f}")
+    sc, intra = sc0, None
+    if vi_outer > 0:
+        sfm_vi, sc_vi, intra_vi = vi_bundle_adjust(K, gyro, timing, sfm, sc0, ta, fa, outer=vi_outer, log=log)
+        if np.isfinite(sc_vi.s) and sc_vi.s > 0:
+            sfm, sc, intra = sfm_vi, sc_vi, intra_vi
+        else:
+            log(f"VI-BA returned s = {sc_vi.s}; keeping the loosely coupled scale")
+    log(f"scale: s {sc.s:.4f} +- {sc.sigma_s:.4f}, t_d {sfm.t_d * 1e3:.3f} ms, b_a {np.round(sc.b_a, 3).tolist()}")
+    anchor_s = timing.anchors(gyro, sfm.t_d)
+    anchor_ns = (gyro.t0_ns + np.round(anchor_s * 1e9)).astype(np.int64)
     Ra = gravity_alignment(sc.g_w)
     R_wc = Ra @ gyro.rotation_s(anchor_s, sfm.b_g)
     p_wc = (sc.s * sfm.positions) @ Ra.T
     pts = (sc.s * sfm.points) @ Ra.T
     info = {"linear_init": li, "ba": sfm.info, "n_tracks": int(sfm.tracks.n_tracks),
-            "n_obs": int(len(sfm.tracks.frame)), "intrinsics_source": intr.source}
-    return PoseResult(camera_id, intr, timing, gyro, sfm, sc, Ra, anchor_ns, R_wc, p_wc, pts, info)
+            "n_obs": int(len(sfm.tracks.frame)), "intrinsics_source": intr.source,
+            "sigma_vis_m": sc.sigma_vis_m, "sigma_acc": sc.sigma_acc, "scale_sigma": sc.sigma_s,
+            "scale_loose": sc0.s}
+    return PoseResult(camera_id, intr, timing, gyro, sfm, sc, Ra, anchor_ns, R_wc, p_wc, pts, info, intra)
 
 
 def write_tum(path: Path, t_ns: np.ndarray, R: np.ndarray, p: np.ndarray) -> None:
@@ -104,7 +124,8 @@ def write_tum(path: Path, t_ns: np.ndarray, R: np.ndarray, p: np.ndarray) -> Non
     q = Rotation.from_matrix(R).as_quat()
     with open(path, "w", encoding="ascii") as f:
         for t, pi, qi in zip(t_ns, p, q):
-            f.write(f"{t * 1e-9:.9f} {pi[0]:.6f} {pi[1]:.6f} {pi[2]:.6f} {qi[0]:.8f} {qi[1]:.8f} {qi[2]:.8f} {qi[3]:.8f}\n")
+            f.write(f"{t * 1e-9:.9f} {pi[0]:.6f} {pi[1]:.6f} {pi[2]:.6f} "
+                    f"{qi[0]:.8f} {qi[1]:.8f} {qi[2]:.8f} {qi[3]:.8f}\n")
 
 
 def recon_summary(pr: PoseResult) -> dict:
