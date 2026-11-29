@@ -10,14 +10,15 @@ from pathlib import Path
 
 import numpy as np
 
-from .capture import (TYPE_ACCELEROMETER, TYPE_ACCELEROMETER_UNCALIBRATED, TYPE_GYROSCOPE,
+from .blur import BLUR_THRESHOLD_PX, blur_from_header, blur_stats, frame_blur_px
+from .capture import (TS_REALTIME, TYPE_ACCELEROMETER, TYPE_ACCELEROMETER_UNCALIBRATED, TYPE_GYROSCOPE,
                       TYPE_GYROSCOPE_UNCALIBRATED, Capture, load_capture)
 from .geom import Intrinsics, camera_rotation, load_profile, resolve_intrinsics
 from .imu import GyroIntegrator
 from .scale import IntraFrameMotion, ScaleResult, estimate_scale, gravity_alignment
 from .sfm import (FrameTiming, SfmResult, bundle_adjust, interp_pos, interp_weights, linear_init,
                   position_covariance)
-from .tracks import track_frames
+from .tracks import Tracks, track_frames
 from .viba import vi_bundle_adjust
 
 
@@ -36,6 +37,7 @@ class PoseResult:
     points_w: np.ndarray           # sparse points (metres, aligned world)
     info: dict = field(default_factory=dict)
     intra: IntraFrameMotion | None = None  # accelerometer intra-frame motion (None: interpolate anchors)
+    blur_px: np.ndarray | None = None      # (n,) gyro-derived motion blur per frame (blur.py)
 
     def pose_at_rows(self, frame: int, rows: np.ndarray, t_d: float | None = None):
         """Camera-to-world rotation and centre for image rows of one frame (rolling shutter)."""
@@ -68,12 +70,66 @@ def frame_timing(cap: Capture) -> FrameTiming:
                        np.array([f.header.rolling_shutter_skew_ns for f in cap.frames]) * 1e-9, h.height)
 
 
+def apply_camera_clock(cap: Capture, warnings: list[str]) -> dict:
+    """Frames stamped with an UNKNOWN time base (timestamp_source 0) may not share the IMU (BOOTTIME) clock.
+    If the capture metadata carries session["camera_clock_offset_ns"] (value to ADD to t_sensor_ns), apply it to
+    those frames; otherwise assume BOOTTIME and warn (t_d then has to absorb any offset)."""
+    n = len(cap.frames)
+    unknown = [f for f in cap.frames if f.header.timestamp_source != TS_REALTIME]
+    info = {"timestamp_source": ("realtime" if not unknown else "unknown" if len(unknown) == n else "mixed"),
+            "unknown_frames": len(unknown), "camera_clock_offset_applied": False, "camera_clock_offset_ns": 0}
+    off = cap.session.get("camera_clock_offset_ns")
+    try:
+        off = None if off is None else int(round(float(off)))
+    except (TypeError, ValueError):
+        warnings.append(f"session camera_clock_offset_ns {off!r} is not a number; ignored")
+        off = None
+    if not unknown:
+        if off:
+            warnings.append(f"camera_clock_offset_ns {off} ignored: frames are stamped on the REALTIME clock")
+        return info
+    if off is not None:
+        for f in unknown:
+            f.header.t_sensor_ns += off
+        info.update(camera_clock_offset_applied=True, camera_clock_offset_ns=off)
+        warnings.append(f"{len(unknown)}/{n} frames have an UNKNOWN timestamp source; applied "
+                        f"camera_clock_offset_ns {off} from the session metadata")
+    else:
+        warnings.append(f"{len(unknown)}/{n} frames have an UNKNOWN timestamp source and the session has no "
+                        "camera_clock_offset_ns: assuming the camera clock equals the IMU clock "
+                        "(t_d absorbs any offset)")
+    return info
+
+
+def apply_rolling_shutter_fallback(cap: Capture, camera_id: str, profile: dict, warnings: list[str]) -> dict:
+    """Header rolling_shutter_skew_ns == 0 means unreported: use the profile readout (cameras[id].rolling_shutter_ms)
+    else keep 0 (global shutter) and warn."""
+    zero = [f for f in cap.frames if f.header.rolling_shutter_skew_ns <= 0]
+    info = {"rolling_shutter_source": "header" if not zero else "none", "rolling_shutter_ms": None}
+    ms = profile.get("cameras", {}).get(camera_id, {}).get("rolling_shutter_ms")
+    if zero and ms is not None and float(ms) > 0:
+        for f in zero:
+            f.header.rolling_shutter_skew_ns = int(round(float(ms) * 1e6))
+        info.update(rolling_shutter_source="profile", rolling_shutter_ms=float(ms))
+        warnings.append(f"{len(zero)}/{len(cap.frames)} frames report no rolling-shutter skew; using the profile "
+                        f"readout {float(ms):g} ms")
+    elif zero:
+        warnings.append(f"{len(zero)}/{len(cap.frames)} frames report no rolling-shutter skew and the profile has "
+                        "no rolling_shutter_ms: treating the shutter as global (skew 0)")
+    return info
+
+
 def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, max_features: int = 400,
                    t_d0: float = 0.0, vi_outer: int = 3, log=print) -> PoseResult:
     camera_id = camera_id or cap.frames[0].camera_id
     cap.frames = [f for f in cap.frames if f.camera_id == camera_id]
     if len(cap.frames) < 5:
         raise ValueError(f"camera {camera_id}: only {len(cap.frames)} frames")
+    warnings: list[str] = []
+    clock = apply_camera_clock(cap, warnings)
+    rs = apply_rolling_shutter_fallback(cap, camera_id, profile, warnings)
+    for w in warnings:
+        log(f"warning: {w}")
     intr = resolve_intrinsics(cap.frames[0].header, cap.device, camera_id, profile)
     K = intr.K
     R_dc = camera_rotation(cap.device, camera_id, profile)
@@ -84,6 +140,9 @@ def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, ma
     Rf = gyro.rotation_s(anchors0)
     R_rel = [Rf[i].T @ Rf[i + 1] for i in range(len(Rf) - 1)]
     tr = track_frames([f.image for f in cap.frames], K, R_rel, max_features=max_features)
+    if intr.has_distortion:  # BA and VI-BA are pinhole: feed them ideal (undistorted) pixel coordinates
+        tr = Tracks(tr.frame, tr.track, intr.undistort_points(tr.uv), tr.n_tracks)
+        log(f"lens distortion {np.round(intr.dist, 4).tolist()} ({intr.dist_source}): observations undistorted")
     log(f"tracks: {tr.n_tracks} tracks, {len(tr.frame)} observations over {len(cap.frames)} frames ({intr.source})")
     P0, X0, li = linear_init(K, gyro, timing, tr, t_d0)
     log(f"linear init: eig_ratio {li['eig_ratio']:.1f}, positive depth {li['positive_depth']:.3f}")
@@ -111,11 +170,17 @@ def estimate_poses(cap: Capture, profile: dict, camera_id: str | None = None, ma
     R_wc = Ra @ gyro.rotation_s(anchor_s, sfm.b_g)
     p_wc = (sc.s * sfm.positions) @ Ra.T
     pts = (sc.s * sfm.points) @ Ra.T
+    f_px = 0.5 * (intr.fx + intr.fy)
+    exp_s = timing.exposure_s
+    blur_host = frame_blur_px(gyro, timing.t_sensor_ns, exp_s, f_px, sfm.t_d, sfm.b_g)
+    gn = np.array([f.header.gyro_norm_rad_s for f in cap.frames])
+    blur, from_hdr = blur_from_header(gn, blur_host, f_px, exp_s)
     info = {"linear_init": li, "ba": sfm.info, "n_tracks": int(sfm.tracks.n_tracks),
             "n_obs": int(len(sfm.tracks.frame)), "intrinsics_source": intr.source,
             "sigma_vis_m": sc.sigma_vis_m, "sigma_acc": sc.sigma_acc, "scale_sigma": sc.sigma_s,
-            "scale_loose": sc0.s}
-    return PoseResult(camera_id, intr, timing, gyro, sfm, sc, Ra, anchor_ns, R_wc, p_wc, pts, info, intra)
+            "scale_loose": sc0.s, "camera_clock": clock, "rolling_shutter": rs,
+            "blur": blur_stats(blur, BLUR_THRESHOLD_PX, from_hdr, blur_host), "warnings": warnings}
+    return PoseResult(camera_id, intr, timing, gyro, sfm, sc, Ra, anchor_ns, R_wc, p_wc, pts, info, intra, blur)
 
 
 def write_tum(path: Path, t_ns: np.ndarray, R: np.ndarray, p: np.ndarray) -> None:
@@ -131,7 +196,8 @@ def write_tum(path: Path, t_ns: np.ndarray, R: np.ndarray, p: np.ndarray) -> Non
 def recon_summary(pr: PoseResult) -> dict:
     return {"schema": "scan3d.recon/1", "camera_id": pr.camera_id,
             "intrinsics": {"fx": pr.intr.fx, "fy": pr.intr.fy, "cx": pr.intr.cx, "cy": pr.intr.cy,
-                           "source": pr.intr.source},
+                           "source": pr.intr.source, "dist_opencv_k1k2p1p2k3": pr.intr.dist.tolist(),
+                           "dist_source": pr.intr.dist_source},
             "frames": int(len(pr.anchor_ns)), "t_d_s": pr.sfm.t_d, "b_g_extra_rad_s": pr.sfm.b_g.tolist(),
             "reproj_rms_px": pr.sfm.rms_px, "inlier_ratio": pr.sfm.inlier_ratio, "scale": pr.scale.s,
             "scale_linear": pr.scale.linear_s, "g_norm_linear": pr.scale.g_norm_linear,

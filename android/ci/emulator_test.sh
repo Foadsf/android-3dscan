@@ -62,6 +62,12 @@ check "$OUT/report_pr$API.json" 'd["action"] == "probe" and "cameras" in d["devi
 if [ "$API" -ge 24 ]; then
   run_action scan "sc$API" --ei duration_ms 3000 --ei width 640 --ei height 480 --ei fps 15
   check "$OUT/report_sc$API.json" 'd["action"] == "scan" and d["frames"] > 0 and d["sensor_events"] >= 0'
+  # contract keys added in 0.2.0: honest applied controls, steady gate outcome, configure log, blur counter
+  check "$OUT/report_sc$API.json" 'all(k in d["session"]["controls"] for k in ("awb_lock", "ois", "noise_reduction", "edge"))'
+  check "$OUT/report_sc$API.json" 'set(("passed", "gyro", "waited_ms")) <= set(d["steady"]) and "ok" in d["camera_configure"]'
+  check "$OUT/report_sc$API.json" 'd["blurry_frames"] >= 0 and "lens_distortion" in list(d["device"]["cameras"].values())[0]'
+  # UNKNOWN camera clocks must carry the offset the host needs to align frames with the IMU
+  check "$OUT/report_sc$API.json" 'list(d["device"]["cameras"].values())[0]["timestamp_source"] == "REALTIME" or "camera_clock_offset_ns" in d["session"]'
   # The report names the capture's path. On recent images the shell user may not read Android/data, so fall back
   # to run-as (the debuggable app's own uid can read its external files dir), then to the internal files dir.
   MCAP=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("mcap", ""))' "$OUT/report_sc$API.json")

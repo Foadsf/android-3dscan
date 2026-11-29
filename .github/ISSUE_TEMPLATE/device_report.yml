@@ -1,0 +1,39 @@
+name: Device report
+description: Report how 3D Scan behaves on your phone (works, fails, or partly works)
+labels: [device]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks: every phone model teaches the project something. In the app, tap **Device report**, then **Share**, and paste the text below. No personal data is in it (model, Android version, camera and sensor capabilities).
+  - type: input
+    id: model
+    attributes:
+      label: Phone model and Android version
+      placeholder: e.g. Samsung SM-N950F, Android 9
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Outcome
+      options: [Scan works, Scan records but reconstruction is poor, Scan fails, App crashes]
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Device report JSON (Device report, then Share)
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: scan_report
+    attributes:
+      label: Scan report JSON (optional; Share after a scan)
+      render: json
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened
+      description: Steps, what you expected, and any crash_*.txt from Android/data/io.github.foadsf.scan3d/files

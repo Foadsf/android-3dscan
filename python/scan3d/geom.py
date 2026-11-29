@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 
@@ -55,15 +56,90 @@ def device_from_camera(facing: str, sensor_orientation: int) -> np.ndarray:
 
 @dataclass
 class Intrinsics:
+    """Pinhole intrinsics plus the OpenCV radial-tangential distortion [k1, k2, p1, p2, k3] of the raw image.
+
+    Everything after the front end (tracks, BA, dense) works in the undistorted image with the same K; with
+    all-zero distortion `undistort_*` return their input unchanged (no remap, bit-identical results)."""
     fx: float
     fy: float
     cx: float
     cy: float
     source: str
+    dist: np.ndarray = field(default_factory=lambda: np.zeros(5))
+    dist_source: str = "none"
+
+    def __post_init__(self):
+        d = np.zeros(5)
+        v = np.asarray(self.dist, dtype=np.float64).ravel()
+        d[:min(5, len(v))] = v[:5]
+        self.dist = d
+        self._maps: dict = {}
 
     @property
     def K(self) -> np.ndarray:
         return np.array([[self.fx, 0, self.cx], [0, self.fy, self.cy], [0, 0, 1.0]])
+
+    @property
+    def has_distortion(self) -> bool:
+        return bool(np.any(self.dist != 0.0))
+
+    def undistort_points(self, uv: np.ndarray) -> np.ndarray:
+        """Raw pixel coordinates (N, 2) -> pixel coordinates of the ideal pinhole image with the same K."""
+        uv = np.asarray(uv, dtype=np.float64)
+        if not self.has_distortion or len(uv) == 0:
+            return uv
+        crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-12)
+        out = cv2.undistortPointsIter(uv.reshape(-1, 1, 2), self.K, self.dist, None, self.K, crit)
+        return out.reshape(-1, 2)
+
+    def distort_points(self, uv: np.ndarray) -> np.ndarray:
+        """Inverse of undistort_points: ideal pinhole pixels -> raw (distorted) pixels."""
+        uv = np.asarray(uv, dtype=np.float64)
+        if not self.has_distortion or len(uv) == 0:
+            return uv
+        x, y = (uv[:, 0] - self.cx) / self.fx, (uv[:, 1] - self.cy) / self.fy
+        xd, yd = distort_normalized(x, y, self.dist)
+        return np.stack([xd * self.fx + self.cx, yd * self.fy + self.cy], 1)
+
+    def undistort_image(self, img: np.ndarray) -> np.ndarray:
+        if not self.has_distortion:
+            return img
+        h, w = img.shape[:2]
+        if (w, h) not in self._maps:
+            self._maps[(w, h)] = cv2.initUndistortRectifyMap(self.K, self.dist, None, self.K, (w, h), cv2.CV_32FC1)
+        mx, my = self._maps[(w, h)]
+        return cv2.remap(img, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+
+def distort_normalized(x: np.ndarray, y: np.ndarray, dist) -> tuple[np.ndarray, np.ndarray]:
+    """OpenCV radial-tangential model on normalised coordinates; dist = [k1, k2, p1, p2, k3]."""
+    k1, k2, p1, p2, k3 = (list(np.ravel(dist)) + [0.0] * 5)[:5]
+    r2 = x * x + y * y
+    rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    return (x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x),
+            y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y)
+
+
+def android_to_opencv_distortion(lens_distortion) -> np.ndarray:
+    """Android LENS_DISTORTION [k1, k2, k3, p1, p2] -> OpenCV [k1, k2, p1, p2, k3]."""
+    d = [float(v) for v in lens_distortion]
+    if len(d) != 5 or not all(np.isfinite(d)):
+        raise ValueError(f"lens_distortion needs 5 finite coefficients [k1,k2,k3,p1,p2], got {lens_distortion!r}")
+    return np.array([d[0], d[1], d[3], d[4], d[2]])
+
+
+def resolve_distortion(device: dict, camera_id: str, profile: dict) -> tuple[np.ndarray, str]:
+    """Per-capture device metadata (Android order) > rig profile (OpenCV order) > none."""
+    c = device.get("cameras", {}).get(camera_id, {})
+    if c.get("lens_distortion") is not None:
+        return android_to_opencv_distortion(c["lens_distortion"]), "device metadata lens_distortion"
+    cam = profile.get("cameras", {}).get(camera_id, {})
+    if cam.get("dist") is not None:
+        d = [float(v) for v in cam["dist"]]
+        if len(d) not in (4, 5):
+            raise ValueError(f"profile dist needs [k1,k2,p1,p2(,k3)], got {cam['dist']!r}")
+        return np.array(d + [0.0] * (5 - len(d))), f"profile {profile.get('name', '?')} dist"
+    return np.zeros(5), "none"
 
 
 def load_profile(path: str | Path | None) -> dict:
@@ -73,6 +149,12 @@ def load_profile(path: str | Path | None) -> dict:
 
 
 def resolve_intrinsics(header, device: dict, camera_id: str, profile: dict) -> Intrinsics:
+    intr = _resolve_pinhole(header, device, camera_id, profile)
+    intr.dist, intr.dist_source = resolve_distortion(device, camera_id, profile)
+    return intr
+
+
+def _resolve_pinhole(header, device: dict, camera_id: str, profile: dict) -> Intrinsics:
     """Per-frame header (if calibrated) > rig profile > spec-sheet estimate from device.json.
 
     All values use the OpenCV convention (pixel centres at integer coordinates)."""

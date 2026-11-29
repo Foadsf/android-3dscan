@@ -63,6 +63,10 @@ JNI(jboolean, offerFrame)(JNIEnv* env, jclass, jbyteArray header, jobject plane,
 JNI(jstring, startImu)(JNIEnv* env, jclass, jstring package_name) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_cap) return env->NewStringUTF("{\"error\":\"no capture\"}");
+    if (g_imu) {  // telemetry reader already running: route its events into the capture
+        g_imu->set_sink(g_cap.get());
+        return env->NewStringUTF(g_imu->describe().c_str());
+    }
     g_imu = std::make_unique<s3d_app::ImuReader>();
     return env->NewStringUTF(g_imu->start(str(env, package_name), g_cap.get()).c_str());
 }
@@ -71,6 +75,22 @@ JNI(void, stopImu)(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_imu.reset();
 }
+
+// Telemetry-only IMU (no capture file): feeds gyroNorm()/imuStats() for the steady gate and the live HUD.
+// startImu() later reuses the running reader and routes its events into the capture.
+JNI(jstring, startTelemetry)(JNIEnv* env, jclass, jstring package_name) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_imu) return env->NewStringUTF("{\"already\":true}");
+    g_imu = std::make_unique<s3d_app::ImuReader>();
+    return env->NewStringUTF(g_imu->start(str(env, package_name), nullptr).c_str());
+}
+
+// Mean |omega| (rad/s) over [t0, t1] on CLOCK_BOOTTIME; NaN if no gyro sample falls inside.
+JNI(jfloat, gyroNorm)(JNIEnv*, jclass, jlong t0, jlong t1) {
+    return s3d_app::gyro_tap().mean_norm(static_cast<int64_t>(t0), static_cast<int64_t>(t1));
+}
+
+JNI(jstring, imuStats)(JNIEnv* env, jclass) { return env->NewStringUTF(s3d_app::gyro_tap().stats().c_str()); }
 
 // Returns the stats JSON, or null if the file could not be finalised.
 JNI(jstring, close)(JNIEnv* env, jclass) {

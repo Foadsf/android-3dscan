@@ -1,0 +1,8 @@
+- Live HUD with camera preview: gyro rate, motion, predicted blur, hold-still and slow-down hints
+- Steady gate before recording; white balance locked with exposure and focus
+- Every frame carries its gyro motion; blurry frames counted
+- Honest applied controls (OIS, noise reduction, edge) from capture results
+- Lens distortion, focus calibration and capabilities in the device report; shareable report
+- Camera clock offset recorded on devices with an UNKNOWN timestamp source
+- Falls back to YUV-only and smaller sizes when a camera rejects the session
+- App icon; crash log next to the reports

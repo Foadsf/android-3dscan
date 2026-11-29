@@ -36,7 +36,9 @@ scan3d inspect scan_demo.mcap
 scan3d recon scan_demo.mcap -o out            # add --profile profiles/<phone>.json if the phone has no intrinsics
 ```
 
-`out/` then holds `trajectory.tum`, `recon.json`, `points.ply` and `mesh.ply`.
+`out/` then holds `trajectory.tum`, `recon.json`, `points.ply`, `mesh.ply` and `mesh.glb`.
+
+In the app, the scanner HUD (a WebView over the camera preview) shows live gyro rate, predicted motion blur, exposure, ISO and frame count, waits for the phone to be held steady before recording, and shows a result card (gates, blurry frames, thermal state) when the scan ends. On devices whose WebView is missing or older than Chromium 49 the app falls back to a plain native screen.
 
 The app also understands `--es action probe` (cameras and sensors) and `--es action selftest` (native core, MCAP writer). Every action writes `report_<run_id>.json` (schema `scan3d.report/1`) next to the capture.
 
@@ -46,7 +48,7 @@ The phone only records; reconstruction runs offline. Rotations come from the gyr
 
 ## Testing against the digital twin
 
-[sim3d](https://github.com/Foadsf/sim3d) emulates a Samsung Galaxy Note8 (SM-N950F) over the real adb protocol. It renders physically modelled camera frames, with rolling shutter, noise and hand tremor, and IMU samples with bias, noise and misalignment. It also exports ground truth. Install sim3d into the same environment, so that this package's twin model (entry point `sim3d.twin.apps`) is picked up, then run:
+[sim3d](https://github.com/Foadsf/sim3d) is a model of a Samsung Galaxy Note8 (SM-N950F) served over the real adb protocol. It renders physically modelled camera frames, with rolling shutter, noise and hand tremor, and IMU samples with bias, noise and misalignment. It also exports ground truth. It does not run Android and does not execute the APK: this package's twin model (`python/scan3d/twin_app.py`) writes the capture and report the app would write, so that you can test the reconstruction and host flows without doing experiments by hand. The APK's own code is tested on Android emulators in CI. Install sim3d into the same environment, so that this package's twin model (entry point `sim3d.twin.apps`) is picked up, then run:
 
 ```sh
 sim3d twin up

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.os.Build;
 import android.os.Process;
 
 import org.json.JSONArray;
@@ -114,9 +115,16 @@ final class ScanRunner {
             return;
         }
         CameraCapture cam = new CameraCapture(cm, id, p.width, p.height, p.fps);
+        if (preview != null) cam.setPreview(preview);
         boolean nativeOpen = false;
+        // IMU first: the steady gate and the HUD need gyro history before recording starts
+        NativeCapture.startTelemetry(ctx.getPackageName());
         try {
+            phase = "opening camera";
             cam.open();
+            live = cam;
+            Report.put(report, "camera_configure", cam.configureLog());
+            phase = "converging AE/AF/AWB";
             cam.convergeAndLock();
             JSONObject device = DeviceInfo.device(ctx, cm, Arrays.asList(id), false);
             JSONObject session = session(p, id, cam);
@@ -128,18 +136,90 @@ final class ScanRunner {
                 return;
             }
             Report.put(report, "imu", new JSONObject(NativeCapture.startImu(ctx.getPackageName())));
+            phase = "hold still";
+            Report.put(report, "steady", steadyGate());
+            phase = "recording";
             long t0 = System.nanoTime();
+            recordStartNs = t0;
+            durationMs = p.durationMs;
             cam.pairer().setRecording(true);
             Thread.sleep(p.durationMs);
             cam.pairer().setRecording(false);
+            phase = "finishing";
             Report.put(report, "recorded_ms", (System.nanoTime() - t0) / 1_000_000L);
             Report.put(report, "mcap", mcap.getAbsolutePath());
             Report.put(report, "device", device);
             Report.put(report, "session", session);
+            Report.put(report, "thermal_status_end", thermalStatus());
         } finally {
+            live = null;
             cam.close();
             if (nativeOpen) finish(report, cam, p);
+            else NativeCapture.stopImu();
+            phase = "idle";
         }
+    }
+
+    // live state for the HUD (worker thread writes, UI thread reads)
+    volatile String phase = "idle";
+    volatile CameraCapture live;
+    volatile long recordStartNs;
+    volatile int durationMs;
+    private volatile android.view.Surface preview;
+
+    /** Optional on-screen preview surface for the next scan. */
+    ScanRunner withPreview(android.view.Surface s) {
+        preview = s;
+        return this;
+    }
+
+    static final float STEADY_RAD_S = 0.05f;
+    static final long STEADY_HOLD_MS = 500, STEADY_TIMEOUT_MS = 3000;
+
+    /**
+     * Waits until the gyro magnitude stays under STEADY_RAD_S for STEADY_HOLD_MS (the IMU bias and the first
+     * keyframe both want a still start), up to STEADY_TIMEOUT_MS. Never fails the scan: the outcome is recorded
+     * so the host can down-weight a moving start. Skipped without a gyro.
+     */
+    private JSONObject steadyGate() throws InterruptedException {
+        JSONObject o = new JSONObject();
+        long start = System.nanoTime();
+        boolean passed = false, gyro = false;
+        float last = Float.NaN;
+        while (elapsedMs(start) < STEADY_TIMEOUT_MS) {
+            long now = NativeCapture.nowNs();
+            last = NativeCapture.gyroNorm(now - STEADY_HOLD_MS * 1_000_000L, now);
+            if (Float.isNaN(last)) {
+                if (elapsedMs(start) > 300) break; // no gyro samples at all
+            } else {
+                gyro = true;
+                // the window must be fully covered, not just its last few samples
+                float head = NativeCapture.gyroNorm(now - STEADY_HOLD_MS * 1_000_000L, now - (STEADY_HOLD_MS - 50) * 1_000_000L);
+                if (!Float.isNaN(head) && last < STEADY_RAD_S) {
+                    passed = true;
+                    break;
+                }
+            }
+            Thread.sleep(25);
+        }
+        Report.put(o, "gyro", gyro);
+        Report.put(o, "passed", passed);
+        Report.put(o, "waited_ms", elapsedMs(start));
+        Report.put(o, "threshold_rad_s", STEADY_RAD_S);
+        Report.put(o, "hold_ms", STEADY_HOLD_MS);
+        Report.put(o, "norm_rad_s", Float.isNaN(last) ? JSONObject.NULL : (Object) (double) last);
+        return o;
+    }
+
+    private static long elapsedMs(long t0) {
+        return (System.nanoTime() - t0) / 1_000_000L;
+    }
+
+    /** PowerManager thermal status (API 29+): 0 none ... 6 shutdown; null below 29. Hot phones throttle and drop. */
+    private Object thermalStatus() {
+        if (Build.VERSION.SDK_INT < 29) return JSONObject.NULL;
+        android.os.PowerManager pm = (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        return pm == null ? JSONObject.NULL : (Object) pm.getCurrentThermalStatus();
     }
 
     private void finish(JSONObject report, CameraCapture cam, ScanParams p) throws org.json.JSONException {
@@ -156,6 +236,13 @@ final class ScanRunner {
         Report.put(report, "queue_overflows", s.optInt("queue_overflows"));
         Report.put(report, "write_errors", s.optInt("write_errors"));
         Report.put(report, "duration_ms", p.durationMs);
+        FramePairer fp = cam.pairer();
+        if (fp != null) {
+            Report.put(report, "blurry_frames", fp.blurryFrames);
+            Report.put(report, "blur_px_limit", FramePairer.BLUR_PX_LIMIT);
+            Long off = fp.clockOffsetNs();
+            Report.put(report, "camera_clock_offset_ns_final", off == null ? JSONObject.NULL : (Object) off);
+        }
         if (frames == 0) Report.error(report, "no frames captured");
         if (s.optInt("write_errors") > 0) Report.error(report, "capture write errors");
     }
@@ -175,10 +262,26 @@ final class ScanRunner {
         JSONObject c = new JSONObject();
         Report.put(c, "ae_lock", cam.aeLocked);
         Report.put(c, "af_lock", cam.afLocked);
-        Report.put(c, "ois", "off");
-        Report.put(c, "noise_reduction", "off");
+        Report.put(c, "awb_lock", cam.awbLocked);
+        // what the capture results report the HAL applied, not what was requested
+        FramePairer fp = cam.pairer();
+        Report.put(c, "ois", fp.oisMode == null ? "unknown" : fp.oisMode == 0 ? "off" : "on");
+        Report.put(c, "noise_reduction", mode(fp.nrMode, "off", "fast", "high_quality", "minimal", "zero_shutter_lag"));
+        Report.put(c, "edge", mode(fp.edgeMode, "off", "fast", "high_quality", "zero_shutter_lag"));
+        Report.put(c, "exposure_ns", fp.lastExposureNs);
+        Report.put(c, "iso", fp.lastIso);
         Report.put(s, "controls", c);
+        Report.put(s, "preview", cam.previewActive());
+        Long off = fp.clockOffsetNs();
+        // only when the camera clock is UNKNOWN: add to frame t_sensor_ns to land on CLOCK_BOOTTIME (the IMU clock)
+        if (off != null) Report.put(s, "camera_clock_offset_ns", off);
+        Report.put(s, "thermal_status", thermalStatus());
         return s;
+    }
+
+    private static String mode(Integer m, String... names) {
+        if (m == null) return "unknown";
+        return m >= 0 && m < names.length ? names[m] : "mode_" + m;
     }
 
     private static String defaultCamera(CameraManager cm) throws CameraAccessException {

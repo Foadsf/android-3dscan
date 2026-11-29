@@ -74,8 +74,55 @@ final class DeviceInfo {
         }
         Report.put(o, "intrinsic_calibration", intr);
         Report.put(o, "pose_translation", pose);
+        Report.put(o, "lens_distortion", distortion(c));
+        Integer fdc = c.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
+        Report.put(o, "focus_distance_calibration", fdc == null ? "unknown"
+                : fdc == 0 ? "UNCALIBRATED" : fdc == 1 ? "APPROXIMATE" : fdc == 2 ? "CALIBRATED" : "level_" + fdc);
+        Report.put(o, "capabilities", capabilities(c));
+        int[] ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+        Report.put(o, "ois_modes", ints(ois));
+        if (Build.VERSION.SDK_INT >= 23) {
+            Report.put(o, "ae_lock_available", Boolean.TRUE.equals(c.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE)));
+            Report.put(o, "awb_lock_available", Boolean.TRUE.equals(c.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)));
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            Report.put(o, "physical_ids", new JSONArray(c.getPhysicalCameraIds()));
+        }
         if (withSizes) Report.put(o, "yuv_sizes", yuvSizes(c));
         return o;
+    }
+
+    /**
+     * Android order [k1, k2, k3, p1, p2] (LENS_DISTORTION, API 28; the deprecated LENS_RADIAL_DISTORTION on
+     * 23-27 has the same layout per the framework docs). null when the HAL publishes none, which is common:
+     * the host then needs a ChArUco calibration (scan3d calibrate) before metric reconstruction.
+     */
+    @SuppressWarnings("deprecation")
+    private static Object distortion(CameraCharacteristics c) {
+        float[] d = null;
+        if (Build.VERSION.SDK_INT >= 28) d = c.get(CameraCharacteristics.LENS_DISTORTION);
+        if (d == null && Build.VERSION.SDK_INT >= 23) d = c.get(CameraCharacteristics.LENS_RADIAL_DISTORTION);
+        return d == null ? JSONObject.NULL : floats(d);
+    }
+
+    private static JSONArray capabilities(CameraCharacteristics c) {
+        int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        JSONArray a = new JSONArray();
+        if (caps == null) return a;
+        String[] names = {"BACKWARD_COMPATIBLE", "MANUAL_SENSOR", "MANUAL_POST_PROCESSING", "RAW", "PRIVATE_REPROCESSING",
+                "READ_SENSOR_SETTINGS", "BURST_CAPTURE", "YUV_REPROCESSING", "DEPTH_OUTPUT", "CONSTRAINED_HIGH_SPEED_VIDEO",
+                "MOTION_TRACKING", "LOGICAL_MULTI_CAMERA", "MONOCHROME", "SECURE_IMAGE_DATA", "SYSTEM_CAMERA",
+                "OFFLINE_PROCESSING", "ULTRA_HIGH_RESOLUTION_SENSOR", "REMOSAIC_REPROCESSING", "DYNAMIC_RANGE_TEN_BIT",
+                "STREAM_USE_CASE", "COLOR_SPACE_PROFILES"};
+        for (int k : caps) a.put(k >= 0 && k < names.length ? names[k] : "cap_" + k);
+        return a;
+    }
+
+    private static Object ints(int[] v) {
+        if (v == null) return JSONObject.NULL;
+        JSONArray a = new JSONArray();
+        for (int i : v) a.put(i);
+        return a;
     }
 
     static Size[] yuvSizeArray(CameraCharacteristics c) {

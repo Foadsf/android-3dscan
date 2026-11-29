@@ -2,10 +2,62 @@
 #include "imu_reader.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace s3d_app {
+
+void GyroTap::push(int64_t t_ns, float norm) {
+    std::lock_guard<std::mutex> lk(mu_);
+    t_[head_] = t_ns;
+    w_[head_] = norm;
+    head_ = (head_ + 1) % kCap;
+    if (count_ < kCap) ++count_;
+}
+
+float GyroTap::mean_norm(int64_t t0, int64_t t1) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    double sum = 0;
+    int n = 0;
+    for (int i = 0; i < count_; ++i) {
+        const int k = (head_ - 1 - i + kCap) % kCap;
+        if (t_[k] < t0) break;  // samples are in time order, newest first
+        if (t_[k] <= t1) {
+            sum += w_[k];
+            ++n;
+        }
+    }
+    return n ? static_cast<float>(sum / n) : std::numeric_limits<float>::quiet_NaN();
+}
+
+std::string GyroTap::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    char buf[160];
+    if (count_ == 0) return "{\"gyro_hz\":0,\"norm_rad_s\":null,\"samples\":0}";
+    const int64_t newest = t_[(head_ - 1 + kCap) % kCap];
+    double sum = 0;
+    int n = 0;
+    int64_t oldest = newest;
+    for (int i = 0; i < count_; ++i) {
+        const int k = (head_ - 1 - i + kCap) % kCap;
+        if (newest - t_[k] > 500000000LL) break;
+        sum += w_[k];
+        oldest = t_[k];
+        ++n;
+    }
+    const double span = static_cast<double>(newest - oldest) * 1e-9;
+    std::snprintf(buf, sizeof buf, "{\"gyro_hz\":%.1f,\"norm_rad_s\":%.4f,\"samples\":%d}",
+                  span > 0 ? (n - 1) / span : 0.0, n ? sum / n : 0.0, count_);
+    return buf;
+}
+
+GyroTap& gyro_tap() {
+    static GyroTap tap;
+    return tap;
+}
+
 namespace {
 
 constexpr int kTypeAccelerometer = 1, kTypeGyroscope = 4, kTypeGyroUncal = 16, kTypeAccelUncal = 35;
@@ -46,10 +98,9 @@ int fastest_rate_us(const ASensor* s) {
 
 std::string ImuReader::start(const std::string& package_name, NativeCapture* sink) {
     stop();
-    sink_ = sink;
+    sink_.store(sink);
     package_ = package_name;
     mgr_ = get_manager(package_);
-    char buf[256];
     if (!mgr_) return "{\"gyro_type\":0,\"accel_type\":0,\"error\":\"no ASensorManager\"}";
     gyro_ = pick(mgr_, kTypeGyroUncal, kTypeGyroscope, &gyro_type_);
     accel_ = pick(mgr_, kTypeAccelerometer, kTypeAccelUncal, &accel_type_);
@@ -60,6 +111,11 @@ std::string ImuReader::start(const std::string& package_name, NativeCapture* sin
     running_ = true;
     thread_ = std::thread(&ImuReader::loop, this);
     for (int i = 0; i < 200 && !ready_ && !failed_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return describe();
+}
+
+std::string ImuReader::describe() const {
+    char buf[256];
     std::snprintf(buf, sizeof buf,
                   "{\"gyro_type\":%d,\"accel_type\":%d,\"gyro_period_us\":%d,\"accel_period_us\":%d,\"queue\":%s}",
                   gyro_type_, accel_type_, gyro_rate_us_, accel_rate_us_, failed_ ? "false" : "true");
@@ -93,13 +149,22 @@ void ImuReader::loop() {
         ssize_t n;
         while ((n = ASensorEventQueue_getEvents(q, ev, 32)) > 0) {
             const uint64_t arrival = boottime_ns();
+            NativeCapture* sink = sink_.load();
             for (ssize_t i = 0; i < n; ++i) {
                 scan3d::SensorEventV1 e;
                 e.t_ns = ev[i].timestamp;
                 e.type = ev[i].type;
                 e.accuracy = ev[i].acceleration.status;
                 std::memcpy(e.v, ev[i].data, sizeof e.v);
-                sink_->offer_sensor(e, arrival);
+                if (e.type == kTypeGyroscope || e.type == kTypeGyroUncal) {
+                    // uncalibrated gyro: data[0..2] rate, data[3..5] the driver's drift estimate
+                    const float* d = ev[i].data;
+                    const bool unc = e.type == kTypeGyroUncal;
+                    const float x = d[0] - (unc ? d[3] : 0.f), y = d[1] - (unc ? d[4] : 0.f),
+                                z = d[2] - (unc ? d[5] : 0.f);
+                    gyro_tap().push(e.t_ns, std::sqrt(x * x + y * y + z * z));
+                }
+                if (sink) sink->offer_sensor(e, arrival);
             }
         }
     }

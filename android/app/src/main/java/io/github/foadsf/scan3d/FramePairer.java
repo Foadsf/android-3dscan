@@ -25,11 +25,27 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
     private final float preW, preH;
     private final boolean hasIntrinsics;
     private final boolean oisCapable;
+    private final float fPxEstimate;
     private final Map<Long, Image> images = new LinkedHashMap<>();
     private final Map<Long, TotalCaptureResult> results = new LinkedHashMap<>();
     private volatile boolean recording;
     private volatile int unpairedFrames;
     private volatile int offered;
+    /** Camera clock -> CLOCK_BOOTTIME when the source is UNKNOWN: min over frames of (arrival - stamp). */
+    private volatile long clockOffsetNs = Long.MAX_VALUE;
+    private volatile int clockSamples;
+    // live telemetry (camera thread writes, UI thread reads)
+    volatile float lastGyroNorm = Float.NaN, lastBlurPx = Float.NaN;
+    volatile long lastExposureNs;
+    volatile int lastIso;
+    volatile int blurryFrames;
+    volatile Integer oisMode, nrMode, edgeMode;
+    volatile boolean awbLockSeen;
+    /**
+     * Frames whose predicted motion blur exceeds this many pixels count as blurry in the HUD and report. Must equal
+     * the host's keyframe threshold (python/scan3d/blur.py BLUR_THRESHOLD_PX) so phone and host agree on "blurry".
+     */
+    static final float BLUR_PX_LIMIT = 1.0f;
 
     FramePairer(CameraCharacteristics chars, int width, int height) {
         this.width = width;
@@ -43,6 +59,26 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
         preH = pre == null ? 0 : pre.height();
         hasIntrinsics = Build.VERSION.SDK_INT >= 23 && chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION) != null;
         oisCapable = Build.VERSION.SDK_INT >= 33;
+        fPxEstimate = focalPx(chars, width, height);
+    }
+
+    /** Spec-sheet focal length in payload pixels (focal mm / sensor mm), for the live blur estimate only. */
+    private static float focalPx(CameraCharacteristics c, int width, int height) {
+        float[] fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        android.util.SizeF phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (fl == null || fl.length == 0 || phys == null || phys.getWidth() <= 0) return 0f;
+        float aspectSensor = phys.getWidth() / phys.getHeight(), aspectImg = (float) width / height;
+        // the stream is a centre crop of the sensor: the axis that fills the sensor sets the scale
+        return aspectImg >= aspectSensor ? fl[0] / phys.getWidth() * width : fl[0] / phys.getHeight() * height;
+    }
+
+    /** Clock offset to add to frame stamps to put them on CLOCK_BOOTTIME, or null when not needed/known. */
+    Long clockOffsetNs() {
+        return timestampSource == 0 && clockSamples > 0 ? clockOffsetNs : null;
+    }
+
+    int timestampSource() {
+        return timestampSource;
     }
 
     void setRecording(boolean on) {
@@ -62,6 +98,12 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
         Image img;
         while ((img = reader.acquireNextImage()) != null) {
             long ts = img.getTimestamp();
+            if (timestampSource == 0) {
+                // arrival - stamp = true offset + delivery latency; the minimum is the tightest bound
+                long d = NativeCapture.nowNs() - ts;
+                if (d < clockOffsetNs) clockOffsetNs = d;
+                clockSamples++;
+            }
             TotalCaptureResult r = results.remove(ts);
             if (r != null) {
                 emit(img, r);
@@ -76,6 +118,7 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
 
     synchronized void onResult(TotalCaptureResult r) {
         Long ts = r.get(CaptureResult.SENSOR_TIMESTAMP);
+        telemetry(r, ts);
         if (ts == null || !recording) return;
         Image img = images.remove(ts);
         if (img != null) {
@@ -95,6 +138,35 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
         for (Image i : images.values()) i.close();
         images.clear();
         results.clear();
+    }
+
+    /** What the device actually applied (requests are not promises) plus the live blur estimate. */
+    private void telemetry(TotalCaptureResult r, Long ts) {
+        oisMode = r.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE);
+        nrMode = r.get(CaptureResult.NOISE_REDUCTION_MODE);
+        edgeMode = r.get(CaptureResult.EDGE_MODE);
+        awbLockSeen = Boolean.TRUE.equals(r.get(CaptureResult.CONTROL_AWB_LOCK));
+        Long exp = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
+        lastExposureNs = exp == null ? 0 : exp;
+        lastIso = iso == null ? 0 : iso;
+        if (ts == null) return;
+        long skew = Build.VERSION.SDK_INT >= 23 ? orZero(r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)) : 0L;
+        long t0 = toBoottime(ts);
+        float w = NativeCapture.gyroNorm(t0, t0 + lastExposureNs + skew);
+        lastGyroNorm = w;
+        lastBlurPx = blurPx(w, lastExposureNs);
+    }
+
+    private long toBoottime(long ts) {
+        Long off = clockOffsetNs();
+        return off != null ? ts + off : ts;
+    }
+
+    /** Predicted motion blur (px) of a frame: |omega| * f * exposure. NaN without gyro or focal length. */
+    private float blurPx(float gyroNorm, long exposureNs) {
+        if (Float.isNaN(gyroNorm) || fPxEstimate <= 0 || exposureNs <= 0) return Float.NaN;
+        return gyroNorm * fPxEstimate * exposureNs * 1e-9f;
     }
 
     private void trimImages() {
@@ -139,12 +211,18 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
             h.rollingShutterSkewNs = orZero(r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW));
             intrinsics(h, r);
         }
+        // mean |omega| over the frame's exposure + readout window (spec: every frame carries it; the host gates)
+        long t0 = toBoottime(imageTs);
+        h.gyroNormRadS = NativeCapture.gyroNorm(t0, t0 + h.exposureNs + h.rollingShutterSkewNs);
+        float bp = blurPx(h.gyroNormRadS, h.exposureNs);
+        if (!Float.isNaN(bp) && bp > BLUR_PX_LIMIT) blurryFrames++;
         if (oisCapable) ois(h, r);
         h.flags |= flags(r);
         return h;
     }
 
     /** LENS_INTRINSIC_CALIBRATION is in pre-correction active-array pixels: rescale to the payload (centre crop). */
+    @android.annotation.TargetApi(23) // called under SDK_INT >= 23 only
     private void intrinsics(FrameHeader h, TotalCaptureResult r) {
         float[] k = hasIntrinsics ? r.get(CaptureResult.LENS_INTRINSIC_CALIBRATION) : null;
         if (k == null || k.length < 4 || preW <= 0 || preH <= 0) return;
@@ -157,6 +235,7 @@ final class FramePairer implements ImageReader.OnImageAvailableListener {
     }
 
     /** Mean of the OIS samples of the frame, as the platform reports them (API 33+). */
+    @android.annotation.TargetApi(28) // called when oisCapable (SDK_INT >= 33) only
     private static void ois(FrameHeader h, TotalCaptureResult r) {
         android.hardware.camera2.params.OisSample[] s = r.get(CaptureResult.STATISTICS_OIS_SAMPLES);
         if (s == null || s.length == 0) return;

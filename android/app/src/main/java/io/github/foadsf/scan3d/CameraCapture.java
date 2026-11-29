@@ -16,6 +16,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Range;
 import android.util.Size;
+import android.view.Surface;
 
 import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
@@ -26,8 +27,11 @@ final class CameraCapture {
     private final CameraManager cm;
     private final String cameraId;
     private final CameraCharacteristics chars;
-    private final Size size;
+    private Size size;
     private final Range<Integer> fpsRange;
+    private Surface preview;
+    private volatile boolean previewActive;
+    private final StringBuilder configureLog = new StringBuilder();
     private final HandlerThread thread = new HandlerThread("scan3d-camera");
     private Handler handler;
     private ImageReader reader;
@@ -39,7 +43,8 @@ final class CameraCapture {
     private volatile Integer aeState, afState;
     private volatile boolean aeLockSeen;
     private volatile int results;
-    boolean aeLocked, afLocked;
+    boolean aeLocked, afLocked, awbLocked;
+    private boolean awbLockAvailable;
 
     CameraCapture(CameraManager cm, String cameraId, int reqW, int reqH, int fps) throws CameraAccessException {
         this.cm = cm;
@@ -92,14 +97,25 @@ final class CameraCapture {
         return best;
     }
 
+    /** Optional on-screen preview; call before open(). Dropped automatically if the device cannot stream both. */
+    void setPreview(Surface s) {
+        preview = s;
+    }
+
+    boolean previewActive() {
+        return previewActive;
+    }
+
+    /** Session attempts in order: requested size with preview, without preview, then smaller YUV sizes. */
+    String configureLog() {
+        return configureLog.toString();
+    }
+
     /** Opens the camera and starts the (unlocked, auto-exposure) repeating request. Throws on any failure. */
     @SuppressLint("MissingPermission")
     void open() throws Exception {
         thread.start();
         handler = new Handler(thread.getLooper());
-        pairer = new FramePairer(chars, size.getWidth(), size.getHeight());
-        reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 8);
-        reader.setOnImageAvailableListener(pairer, handler);
         CountDownLatch opened = new CountDownLatch(1);
         cm.openCamera(cameraId, new CameraDevice.StateCallback() {
             @Override public void onOpened(CameraDevice d) { camera = d; opened.countDown(); }
@@ -108,16 +124,52 @@ final class CameraCapture {
         }, handler);
         if (!opened.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("camera open timed out");
         if (camera == null) throw new IllegalStateException(failure != null ? failure : "camera not opened");
-        CountDownLatch configured = new CountDownLatch(1);
-        camera.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
-            @Override public void onConfigured(CameraCaptureSession s) { session = s; configured.countDown(); }
-            @Override public void onConfigureFailed(CameraCaptureSession s) { failure = "session configuration failed"; configured.countDown(); }
-        }, handler);
-        if (!configured.await(10, TimeUnit.SECONDS) || session == null) {
-            throw new IllegalStateException(failure != null ? failure : "capture session timed out");
+        // Some HALs (LEGACY/LIMITED, odd vendor stream tables) reject YUV + preview or the requested size:
+        // degrade instead of failing the scan, and record every attempt.
+        Size[] all = DeviceInfo.yuvSizeArray(chars);
+        java.util.List<Size> sizes = new java.util.ArrayList<>();
+        sizes.add(size);
+        for (Size s : smallerThan(all, size)) if (sizes.size() < 4) sizes.add(s);
+        for (Size s : sizes) {
+            if (preview != null && s == size && tryConfigure(s, true)) break;
+            if (tryConfigure(s, false)) break;
         }
+        if (session == null) throw new IllegalStateException("no capture session could be configured: " + configureLog);
         builder = baseRequest();
         session.setRepeatingRequest(builder.build(), callback, handler);
+    }
+
+    private boolean tryConfigure(Size s, boolean withPreview) throws Exception {
+        if (reader != null) reader.close();
+        pairer = new FramePairer(chars, s.getWidth(), s.getHeight());
+        reader = ImageReader.newInstance(s.getWidth(), s.getHeight(), ImageFormat.YUV_420_888, 8);
+        reader.setOnImageAvailableListener(pairer, handler);
+        java.util.List<Surface> targets = new java.util.ArrayList<>();
+        targets.add(reader.getSurface());
+        if (withPreview) targets.add(preview);
+        failure = null;
+        CountDownLatch configured = new CountDownLatch(1);
+        camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
+            @Override public void onConfigured(CameraCaptureSession cs) { session = cs; configured.countDown(); }
+            @Override public void onConfigureFailed(CameraCaptureSession cs) { failure = "configure failed"; configured.countDown(); }
+        }, handler);
+        boolean ok = configured.await(10, TimeUnit.SECONDS) && session != null;
+        configureLog.append(configureLog.length() == 0 ? "" : "; ").append(s.getWidth()).append('x').append(s.getHeight())
+                .append(withPreview ? "+preview" : "").append(ok ? " ok" : " " + (failure != null ? failure : "timeout"));
+        if (ok) {
+            size = s;
+            previewActive = withPreview;
+        }
+        return ok;
+    }
+
+    /** YUV sizes strictly smaller in area than ref, largest first. */
+    static java.util.List<Size> smallerThan(Size[] all, Size ref) {
+        java.util.List<Size> out = new java.util.ArrayList<>();
+        long a = (long) ref.getWidth() * ref.getHeight();
+        for (Size s : all) if ((long) s.getWidth() * s.getHeight() < a) out.add(s);
+        Collections.sort(out, (x, y) -> Long.compare((long) y.getWidth() * y.getHeight(), (long) x.getWidth() * x.getHeight()));
+        return out;
     }
 
     private final CameraCaptureSession.CaptureCallback callback = new CameraCaptureSession.CaptureCallback() {
@@ -134,6 +186,7 @@ final class CameraCapture {
     private CaptureRequest.Builder baseRequest() throws CameraAccessException {
         CaptureRequest.Builder b = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
         b.addTarget(reader.getSurface());
+        if (previewActive) b.addTarget(preview);
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
         if (fpsRange != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
@@ -176,8 +229,13 @@ final class CameraCapture {
     void convergeAndLock() throws Exception {
         long t0 = System.nanoTime();
         while (elapsedMs(t0) < 3000 && !(elapsedMs(t0) > 600 && results >= 5 && aeSettled())) Thread.sleep(20);
-        Boolean lockAvail = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE);
+        // the availability key is API 23; below it, try the lock and let the capture result say whether it held
+        Boolean lockAvail = Build.VERSION.SDK_INT >= 23 ? chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) : Boolean.TRUE;
         if (Boolean.TRUE.equals(lockAvail)) builder.set(CaptureRequest.CONTROL_AE_LOCK, true);
+        // white balance drifting mid-scan corrupts photometric matching and texture: lock it with exposure
+        awbLockAvailable = Build.VERSION.SDK_INT >= 23
+                && Boolean.TRUE.equals(chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE));
+        if (awbLockAvailable) builder.set(CaptureRequest.CONTROL_AWB_LOCK, true);
         boolean af = supportsAf();
         if (af) {
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
@@ -191,6 +249,7 @@ final class CameraCapture {
         }
         aeLocked = Boolean.TRUE.equals(lockAvail) && aeLockSeen;
         afLocked = af && afIsLocked();
+        awbLocked = awbLockAvailable && pairer.awbLockSeen;
     }
 
     private boolean aeSettled() {

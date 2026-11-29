@@ -3,6 +3,7 @@ tremor), random points in front of the camera, observations projected at each ro
 position solved by fixed-point iteration), camera-IMU offset t_d, white pixel noise."""
 import numpy as np
 
+from scan3d.geom import distort_normalized
 from scan3d.imu import GyroIntegrator
 from scan3d.sfm import FrameTiming
 from scan3d.tracks import Tracks
@@ -37,7 +38,8 @@ def omega(t):
     return w + 0.01 * np.c_[np.sin(2 * np.pi * 8.1 * t), np.sin(2 * np.pi * 6.7 * t + 1), np.sin(2 * np.pi * 9.3 * t)]
 
 
-def scene(seed=0, dur=4.0, fps=30.0, t_d=0.003, n_pts=150, noise_px=0.3, acc_noise=0.02, rotate=True):
+def scene(seed=0, dur=4.0, fps=30.0, t_d=0.003, n_pts=150, noise_px=0.3, acc_noise=0.02, rotate=True, dist=None):
+    """dist: OpenCV [k1, k2, p1, p2, k3]; observations are then the DISTORTED pixels (rows timed by them)."""
     rng = np.random.default_rng(seed)
     t_imu = np.arange(0.0, dur + 0.2, 1 / 400)
     t_ns = (1_000_000_000 + np.round(t_imu * 1e9)).astype(np.int64)
@@ -53,7 +55,10 @@ def scene(seed=0, dur=4.0, fps=30.0, t_d=0.003, n_pts=150, noise_px=0.3, acc_noi
     for _ in range(6):
         t = timing.row_times(gyro, fr, v, t_d)
         pc = np.einsum("nji,nj->ni", gyro.rotation_s(t), X[tk] - pos(t))
-        u, v = K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2], K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]
+        xn, yn = pc[:, 0] / pc[:, 2], pc[:, 1] / pc[:, 2]
+        if dist is not None:
+            xn, yn = distort_normalized(xn, yn, dist)
+        u, v = K[0, 0] * xn + K[0, 2], K[1, 1] * yn + K[1, 2]
     ok = (u > 2) & (u < W - 2) & (v > 2) & (v < H - 2) & (pc[:, 2] > 0)
     uv = np.c_[u, v][ok] + rng.normal(0, noise_px, (int(ok.sum()), 2))
     tr = Tracks(fr[ok], tk[ok], uv, n_pts)

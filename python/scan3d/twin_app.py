@@ -31,7 +31,7 @@ from typing import Any
 import numpy as np
 
 from . import PACKAGE, __version__
-from .capture import (FLAG_AE_LOCKED, FLAG_AF_LOCKED, TS_REALTIME, TYPE_ACCELEROMETER, TYPE_GYROSCOPE_UNCALIBRATED,
+from .capture import (FLAG_AE_LOCKED, FLAG_AF_LOCKED, TS_REALTIME, TS_UNKNOWN, TYPE_ACCELEROMETER, TYPE_GYROSCOPE_UNCALIBRATED,
                       CaptureWriter, FrameHeader, SensorEvent)
 
 try:  # sim3d is only present where the twin runs; importing this module elsewhere must still work
@@ -41,6 +41,13 @@ except ImportError:  # pragma: no cover
     Intent = Any  # type: ignore[assignment,misc]
 
 GT_ROOT = "/data/local/tmp/sim3d_gt"
+from .blur import BLUR_THRESHOLD_PX as BLUR_PX_LIMIT  # one value for app HUD, twin and host keyframes
+STEADY_THRESHOLD_RAD_S, STEADY_HOLD_MS = 0.05, 500
+CAPABILITY_NAMES = {0: "BACKWARD_COMPATIBLE", 1: "MANUAL_SENSOR", 2: "MANUAL_POST_PROCESSING", 3: "RAW",
+                    4: "PRIVATE_REPROCESSING", 5: "READ_SENSOR_SETTINGS", 6: "BURST_CAPTURE", 7: "YUV_REPROCESSING",
+                    8: "DEPTH_OUTPUT", 9: "CONSTRAINED_HIGH_SPEED_VIDEO", 10: "MOTION_TRACKING",
+                    11: "LOGICAL_MULTI_CAMERA", 12: "MONOCHROME", 13: "SECURE_IMAGE_DATA", 14: "SYSTEM_CAMERA",
+                    15: "OFFLINE_PROCESSING"}
 F_1440 = 1136.5  # twin wide-camera focal length at 1440 px width (sim3d calibration, docs/TWIN.md)
 # Android device frame <- camera frame for a back camera with SENSOR_ORIENTATION 90 (columns: camera x, y, z).
 R_DC_BACK_90 = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
@@ -92,11 +99,13 @@ def build_sim(p: dict[str, Any]):
 
 
 def device_json(app: Any, p: dict[str, Any]) -> dict[str, Any]:
+    """device.json as the app writes it (camera keys: see docs/FORMAT.md)."""
     tmpl_path = app.device.profile.root / "probe_template.json"
     tmpl = json.loads(tmpl_path.read_text(encoding="utf-8")) if tmpl_path.is_file() else {}
     dev = tmpl.get("device", {})
-    chars = next((e.get("characteristics", {}) for e in tmpl.get("cameras", {}).get("entries", [])
-                  if e.get("id") == p["camera"]), {})
+    entry = next((e for e in tmpl.get("cameras", {}).get("entries", []) if e.get("id") == p["camera"]), {})
+    chars = entry.get("characteristics", {})
+    physical_ids = entry.get("physical_ids") or []
     if not isinstance(chars, dict):
         chars = {}
     return {"schema": "scan3d.device/1", "manufacturer": dev.get("manufacturer"), "model": dev.get("model"),
@@ -111,7 +120,16 @@ def device_json(app: Any, p: dict[str, Any]) -> dict[str, Any]:
                 "active_array": chars.get("android.sensor.info.activeArraySize"),
                 "focal_lengths_mm": chars.get("android.lens.info.availableFocalLengths"),
                 "intrinsic_calibration": chars.get("android.lens.intrinsicCalibration"),
-                "pose_translation": chars.get("android.lens.poseTranslation")}},
+                "pose_translation": chars.get("android.lens.poseTranslation"),
+                # LENS_DISTORTION, Android order [k1, k2, k3, p1, p2]; the SM-N950F publishes none
+                "lens_distortion": chars.get("android.lens.distortion"),
+                "focus_distance_calibration": chars.get("android.lens.info.focusDistanceCalibration"),
+                "capabilities": [CAPABILITY_NAMES.get(c, str(c))
+                                 for c in chars.get("android.request.availableCapabilities", [])],
+                "ois_modes": chars.get("android.lens.info.availableOpticalStabilization", []),
+                "ae_lock_available": bool(chars.get("android.control.aeLockAvailable", False)),
+                "awb_lock_available": bool(chars.get("android.control.awbLockAvailable", False)),
+                "physical_ids": list(physical_ids or [])}},
             "sensors": [{"type": TYPE_GYROSCOPE_UNCALIBRATED, "name": "twin gyroscope (uncalibrated)",
                          "rate_hz": p["imu_rate_hz"]},
                         {"type": TYPE_ACCELEROMETER, "name": "twin accelerometer", "rate_hz": p["imu_rate_hz"]}]}
@@ -210,6 +228,23 @@ def ground_truth(p, cam, frames, imu, traj, mesh, to_boot) -> dict[str, np.ndarr
             "K_opencv": np.array([cam.fx, cam.fy, cam.cx - 0.5, cam.cy - 0.5]), "R_dc": R_DC_BACK_90}
 
 
+def header_gyro_norms(t_sensor_ns: np.ndarray, window_ns: int, t_gyro_ns: np.ndarray, gyro: np.ndarray,
+                      bias: np.ndarray | None = None) -> np.ndarray:
+    """Mean bias-corrected |gyro| over [t_sensor, t_sensor + window] (BOOTTIME), the header's gyro_norm_rad_s;
+    NaN where the window holds no gyro sample."""
+    w = np.linalg.norm(np.asarray(gyro, dtype=np.float64) - (0.0 if bias is None else bias), axis=1)
+    c = np.concatenate([[0.0], np.cumsum(w)])
+    lo = np.searchsorted(t_gyro_ns, t_sensor_ns, side="left")
+    hi = np.searchsorted(t_gyro_ns, t_sensor_ns + window_ns, side="right")
+    n = hi - lo
+    return np.where(n > 0, (c[hi] - c[lo]) / np.maximum(n, 1), np.nan)
+
+
+def camera_clock_offset_ns(p: dict[str, Any]) -> int:
+    """What the app computes when the camera clock is UNKNOWN: min over frames of (arrival - t_sensor)."""
+    return int((p["exposure_s"] + p["rolling_shutter_s"]) * 1e9) + 30_000_000
+
+
 def write_capture(path_host: str, p: dict[str, Any], dev: dict, session: dict, run_id: str, cam, frames, imu,
                   to_boot) -> dict[str, Any]:
     exp_ns, ro_ns = int(p["exposure_s"] * 1e9), int(p["rolling_shutter_s"] * 1e9)
@@ -217,16 +252,21 @@ def write_capture(path_host: str, p: dict[str, Any], dev: dict, session: dict, r
     w = CaptureWriter(path_host, f"scan3d-twin/{__version__}", json.dumps(dev), json.dumps(session), create_ns,
                       {"run_id": run_id})
     msgs: list[tuple[int, int, Any]] = []
+    t_ns = to_boot(imu["t_ns"] * 1e-9)
+    gyro_d, acc_d = imu["gyro"] @ R_DC_BACK_90.T, imu["accel"] @ R_DC_BACK_90.T
+    ts_known = dev["cameras"][p["camera"]].get("timestamp_source") == "REALTIME"
+    t_sens = to_boot(np.array([f[0] for f in frames]) - p["exposure_s"] / 2 - p["t_d_s"])
+    # the twin's uncalibrated gyro reports a zero bias estimate (values[3:6]), so the correction is zero
+    gnorm = header_gyro_norms(t_sens, exp_ns + ro_ns, t_ns, gyro_d, np.zeros(3))
     for i, (t_true, gray, _d) in enumerate(frames):
-        t_sensor = int(to_boot(np.array([t_true - p["exposure_s"] / 2 - p["t_d_s"]]))[0])
+        t_sensor = int(t_sens[i])
         hd = FrameHeader(t_sensor_ns=t_sensor, exposure_ns=exp_ns, frame_duration_ns=int(1e9 / p["fps"]),
                          rolling_shutter_skew_ns=ro_ns, frame_number=i, iso=100, focus_distance_diopters=4.0,
                          focal_length_mm=4.3, width=cam.width, height=cam.height, row_stride=cam.width,
                          payload_bytes=cam.width * cam.height, flags=FLAG_AE_LOCKED | FLAG_AF_LOCKED,
-                         timestamp_source=TS_REALTIME, t_arrival_ns=t_sensor + exp_ns + ro_ns + 30_000_000)
+                         gyro_norm_rad_s=float(gnorm[i]), timestamp_source=TS_REALTIME if ts_known else TS_UNKNOWN,
+                         t_arrival_ns=t_sensor + exp_ns + ro_ns + 30_000_000)
         msgs.append((hd.t_arrival_ns, 0, (hd, gray.tobytes())))
-    t_ns = to_boot(imu["t_ns"] * 1e-9)
-    gyro_d, acc_d = imu["gyro"] @ R_DC_BACK_90.T, imu["accel"] @ R_DC_BACK_90.T
     for k in range(len(t_ns)):
         msgs.append((int(t_ns[k]) + 2_000_000, 1, SensorEvent(int(t_ns[k]), TYPE_GYROSCOPE_UNCALIBRATED, 3,
                                                               (*gyro_d[k], 0.0, 0.0, 0.0))))
@@ -239,6 +279,10 @@ def write_capture(path_host: str, p: dict[str, Any], dev: dict, session: dict, r
             w.write_sensor(payload, arrival)
     stats = {"frames": w.frames, "sensor_events": w.sensor_events, "dropped_frames": 0, "queue_overflows": 0}
     w.close(json.dumps(stats), msgs[-1][0] + 1)
+    f_px = 0.5 * (cam.fx + cam.fy)
+    blur = gnorm * f_px * p["exposure_s"]
+    stats["_blurry_frames"] = int(np.sum(blur > BLUR_PX_LIMIT))
+    stats["_gyro_norm_rad_s"] = float(np.nanmean(gnorm)) if np.isfinite(gnorm).any() else None
     return stats
 
 
@@ -294,7 +338,13 @@ class ScanApp(VirtualApp):  # type: ignore[misc,valid-type]
         dev = device_json(self, p)
         session = {"schema": "scan3d.session/1", "run_id": run_id, "camera_id": p["camera"], "width": p["width"],
                    "height": p["height"], "target_fps": p["fps"], "duration_ms": int(p["duration_s"] * 1000),
-                   "controls": {"ae_lock": True, "af_lock": True, "ois": "off", "noise_reduction": "off"}}
+                   "controls": {"ae_lock": True, "af_lock": True, "awb_lock": True, "ois": "off",
+                                "noise_reduction": "off", "edge": "off",
+                                "exposure_ns": int(p["exposure_s"] * 1e9), "iso": 100},
+                   "preview": False, "thermal_status": None}
+        unknown_clock = dev["cameras"][p["camera"]].get("timestamp_source") != "REALTIME"
+        if unknown_clock:  # value to ADD to t_sensor_ns to get BOOTTIME
+            session["camera_clock_offset_ns"] = camera_clock_offset_ns(p)
         mcap_dev = posixpath.join(self.files_dir, f"scan_{run_id}.mcap")
         stats = write_capture(str(self.device.vfs.host(mcap_dev)), p, dev, session, run_id, cam, frames, imu,
                               to_boot)
@@ -304,6 +354,13 @@ class ScanApp(VirtualApp):  # type: ignore[misc,valid-type]
         gt_dir = posixpath.join(GT_ROOT, run_id)
         self.device.vfs.mkdir(gt_dir, parents=True)
         self.device.vfs.write(posixpath.join(gt_dir, "gt.npz"), buf.getvalue())
+        blurry, gyro_mean = stats.pop("_blurry_frames"), stats.pop("_gyro_norm_rad_s")
         self.report(run_id, {"action": "scan", "status": "ok", "mcap": mcap_dev, **stats,
+                             "steady": {"gyro": True, "passed": True, "waited_ms": 0,
+                                        "threshold_rad_s": STEADY_THRESHOLD_RAD_S, "hold_ms": STEADY_HOLD_MS,
+                                        "norm_rad_s": gyro_mean},
+                             "camera_configure": f"{p['width']}x{p['height']} ok",
+                             "blurry_frames": blurry, "blur_px_limit": BLUR_PX_LIMIT,
+                             "camera_clock_offset_ns_final": session.get("camera_clock_offset_ns"),
                              "duration_ms": int(p["duration_s"] * 1000), "errors": [],
                              "render_wall_s": round(time.time() - t_wall, 1)})

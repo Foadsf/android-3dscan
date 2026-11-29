@@ -1,0 +1,73 @@
+{
+  "what": "stored sim3d SM-N950F twin captures re-reconstructed and evaluated with the 0.2.0 host pipeline (scan3d recon + scan3d evaluate against gt.npz)",
+  "date": "2026-11-29",
+  "base_commit": "a07159c",
+  "note": "twin results are a model of the phone, not phone measurements; the captures themselves are local (gitignored) under results-twin/<name>/scan.mcap",
+  "gates": {
+    "ate_sim3_mm": "< 15",
+    "scale_error_pct": "< 5",
+    "rot_err_deg": "< 1",
+    "t_d_err_ms": "< 0.5",
+    "accuracy_mm": "< 12",
+    "fscore_10mm": "> 0.65"
+  },
+  "runs": {
+    "e2e-640x480-s23": {
+      "metrics": {
+        "ate_sim3_mm": 0.6858,
+        "scale_error_pct": 0.79,
+        "rot_err_deg": 0.7734,
+        "t_d_err_ms": 0.0384,
+        "accuracy_mm": 6.2592,
+        "fscore_10mm": 0.8953
+      },
+      "pass": {
+        "ate_sim3_mm": true,
+        "scale_error_pct": true,
+        "rot_err_deg": true,
+        "t_d_err_ms": true,
+        "accuracy_mm": true,
+        "fscore_10mm": true
+      },
+      "all_pass": true
+    },
+    "e2e-640x480-s11": {
+      "metrics": {
+        "ate_sim3_mm": 0.5444,
+        "scale_error_pct": 0.6517,
+        "rot_err_deg": 0.8898,
+        "t_d_err_ms": 0.0397,
+        "accuracy_mm": 5.5829,
+        "fscore_10mm": 0.9296
+      },
+      "pass": {
+        "ate_sim3_mm": true,
+        "scale_error_pct": true,
+        "rot_err_deg": true,
+        "t_d_err_ms": true,
+        "accuracy_mm": true,
+        "fscore_10mm": true
+      },
+      "all_pass": true
+    },
+    "twin-640x480-s7": {
+      "metrics": {
+        "ate_sim3_mm": 0.8054,
+        "scale_error_pct": 0.1809,
+        "rot_err_deg": 0.9003,
+        "t_d_err_ms": 0.017,
+        "accuracy_mm": 4.4346,
+        "fscore_10mm": 0.9578
+      },
+      "pass": {
+        "ate_sim3_mm": true,
+        "scale_error_pct": true,
+        "rot_err_deg": true,
+        "t_d_err_ms": true,
+        "accuracy_mm": true,
+        "fscore_10mm": true
+      },
+      "all_pass": true
+    }
+  }
+}

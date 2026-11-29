@@ -1,0 +1,1 @@
+Record synchronised camera + IMU scans for metric 3D reconstruction

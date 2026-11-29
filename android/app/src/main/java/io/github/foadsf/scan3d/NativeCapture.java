@@ -28,6 +28,15 @@ final class NativeCapture {
 
     static native void stopImu();
 
+    /** Starts the IMU for telemetry only (steady gate, HUD); a later startImu() routes it into the capture. */
+    static native String startTelemetry(String packageName);
+
+    /** Mean gyro magnitude (rad/s, bias-corrected) over [t0, t1] on CLOCK_BOOTTIME; NaN without samples. */
+    static native float gyroNorm(long t0Ns, long t1Ns);
+
+    /** JSON {"gyro_hz", "norm_rad_s", "samples"} over the last 0.5 s. */
+    static native String imuStats();
+
     /** Drains the queues and closes the file. Returns the stats JSON, or null if finalising failed. */
     static native String close();
 

@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-hand="right">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>scan3d</title>
+<style>
+/* ===== 1. Tokens + themes (dark field / outdoor daylight) ===== */
+:root{
+  --bg-void:#0A0E14;--bg-surface:#121822;--bg-elevated:#1A2230;
+  --bg-glass:rgba(10,14,20,.76);--bg-glass-strong:rgba(18,24,34,.9);
+  --border-hairline:rgba(148,163,184,.16);--border-strong:rgba(148,163,184,.30);
+  --text-primary:#F1F5F9;--text-secondary:#94A3B8;--text-muted:#64748B;
+  --accent-cyan:#22D3EE;--accent-cyan-soft:rgba(34,211,238,.15);
+  --status-emerald:#10B981;--status-emerald-soft:rgba(16,185,129,.16);
+  --status-amber:#F59E0B;--status-amber-soft:rgba(245,158,11,.18);
+  --status-coral:#F43F5E;--status-coral-soft:rgba(244,63,94,.20);
+  --shadow-elevated:0 12px 32px rgba(0,0,0,.45);
+  --radius-sm:10px;--radius-md:14px;--radius-lg:20px;--radius-pill:999px;
+  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,Menlo,Consolas,"Roboto Mono","Courier New",monospace;
+}
+html[data-theme="daylight"]{
+  --bg-void:#F1F5F9;--bg-surface:#FFFFFF;--bg-elevated:#E2E8F0;
+  --bg-glass:rgba(255,255,255,.88);--bg-glass-strong:rgba(248,250,252,.95);
+  --border-hairline:rgba(15,23,42,.18);--border-strong:rgba(15,23,42,.34);
+  --text-primary:#0F172A;--text-secondary:#334155;--text-muted:#475569;
+  --accent-cyan:#0284C7;--accent-cyan-soft:rgba(2,132,199,.14);
+  --status-emerald:#047857;--status-emerald-soft:rgba(5,150,105,.15);
+  --status-amber:#B45309;--status-amber-soft:rgba(217,119,6,.16);
+  --status-coral:#E11D48;--status-coral-soft:rgba(225,29,72,.16);
+  --shadow-elevated:0 10px 26px rgba(15,23,42,.14);
+}
+
+/* ===== 2. Reset. Page background stays transparent: the native camera preview is behind the WebView ===== */
+*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;height:100%;width:100%;overflow:hidden;background:transparent;color:var(--text-primary);
+  font-family:var(--font-sans);font-size:14px;line-height:1.4}
+.mono{font-family:var(--font-mono)}
+button,input,select{font-family:inherit;color:inherit}
+button{cursor:pointer;border:none;background:none;padding:0;touch-action:manipulation;-webkit-user-select:none;user-select:none;
+  transition:transform 150ms,background-color 150ms,border-color 150ms,color 150ms}
+button:active{transform:scale(.96)}
+button[disabled]{opacity:.45;cursor:default}
+button:focus,input:focus{outline:2px solid var(--accent-cyan);outline-offset:2px}
+pre{margin:0}
+#demo-backdrop{display:none;position:fixed;top:0;right:0;bottom:0;left:0;z-index:-1;
+  background:linear-gradient(135deg,#1c2733 0%,#3a4a3c 45%,#2b2f3e 100%)}
+#demo-banner{display:none;position:fixed;top:0;left:0;right:0;height:20px;z-index:80;text-align:center;font-size:11px;
+  font-weight:800;letter-spacing:.06em;line-height:20px;background:var(--status-amber);color:#1a1000;pointer-events:none}
+html.demo #demo-backdrop,html.demo #demo-banner{display:block}
+
+/* ===== 3. Shell + nav ===== */
+#app-shell{position:relative;width:100%;height:100%;display:grid;grid-template-columns:1fr;grid-template-rows:1fr auto;
+  grid-template-areas:"main" "nav";overflow:hidden}
+html.demo #app-shell{top:20px;height:calc(100% - 20px)}
+#app-nav{grid-area:nav;background:var(--bg-surface);border-top:1px solid var(--border-hairline);display:flex;align-items:center;
+  justify-content:space-around;padding:6px 8px;z-index:25}
+.nav-btn{flex:1 1 0;min-height:52px;min-width:56px;border-radius:var(--radius-md);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;color:var(--text-muted);font-size:11px;font-weight:600;position:relative;padding:4px 6px;margin:0 2px}
+.nav-btn svg{width:22px;height:22px;stroke-width:1.85;margin-bottom:3px}
+.nav-btn.active{color:var(--accent-cyan);background:var(--accent-cyan-soft)}
+@media (min-width:720px){
+  #app-shell{grid-template-columns:88px 1fr;grid-template-rows:1fr;grid-template-areas:"nav main"}
+  html[data-hand="left"] #app-shell{grid-template-columns:1fr 88px;grid-template-areas:"main nav"}
+  #app-nav{flex-direction:column;justify-content:flex-start;border-top:none;border-right:1px solid var(--border-hairline);padding:10px 8px}
+  html[data-hand="left"] #app-nav{border-right:none;border-left:1px solid var(--border-hairline)}
+  .nav-btn{flex:0 0 auto;width:100%;min-height:54px;margin:0 0 6px 0}
+}
+@media (min-width:720px) and (max-height:460px){
+  .nav-btn{min-height:48px;font-size:10px;margin-bottom:4px}
+  .nav-btn svg{width:19px;height:19px;margin-bottom:2px}
+}
+
+/* ===== 4. Views + shared components ===== */
+#app-main{grid-area:main;position:relative;min-width:0;min-height:0;overflow:hidden}
+.view-panel{position:absolute;top:0;right:0;bottom:0;left:0;display:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.view-panel.active{display:flex}
+.view-panel.opaque{background:var(--bg-void)}
+.scroll-view{overflow-y:auto;-webkit-overflow-scrolling:touch;padding:16px}
+.scroll-view>*+*{margin-top:14px}
+.view-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.view-header h1{margin:0;font-size:18px;font-weight:700}
+.view-header p{margin:2px 0 0;font-size:12px;color:var(--text-secondary)}
+.btn-row{display:flex;flex-wrap:wrap;gap:8px}
+.card{background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-lg);padding:14px;box-shadow:var(--shadow-elevated)}
+.card-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.card-title{font-size:13px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:var(--text-secondary);margin:0}
+.badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:var(--radius-pill);font-size:11px;font-weight:700;border:1px solid transparent;white-space:nowrap}
+.badge-emerald{background:var(--status-emerald-soft);color:var(--status-emerald);border-color:rgba(16,185,129,.35)}
+.badge-cyan{background:var(--accent-cyan-soft);color:var(--accent-cyan);border-color:rgba(34,211,238,.35)}
+.badge-amber{background:var(--status-amber-soft);color:var(--status-amber);border-color:rgba(245,158,11,.38)}
+.badge-coral{background:var(--status-coral-soft);color:var(--status-coral);border-color:rgba(244,63,94,.40)}
+.touch-pill{min-height:44px;padding:0 14px;border-radius:var(--radius-pill);background:var(--bg-glass-strong);border:1px solid var(--border-hairline);
+  color:var(--text-primary);font-size:12px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+.touch-pill svg{width:16px;height:16px;flex-shrink:0;margin-right:6px}
+.touch-pill.active{background:var(--accent-cyan-soft);border-color:var(--accent-cyan);color:var(--accent-cyan)}
+.primary-btn,.secondary-btn{min-height:48px;padding:0 18px;border-radius:var(--radius-md);font-weight:800;font-size:13px;
+  display:inline-flex;align-items:center;justify-content:center}
+.primary-btn{background:var(--accent-cyan);color:#041019;box-shadow:0 6px 20px rgba(34,211,238,.25)}
+.secondary-btn{background:var(--bg-elevated);border:1px solid var(--border-strong);color:var(--text-primary);font-weight:700}
+.primary-btn svg,.secondary-btn svg{margin-right:8px;flex-shrink:0}
+.cards{display:grid;grid-template-columns:1fr;grid-gap:14px;gap:14px;align-items:start}
+@media (min-width:720px){.cards.two{grid-template-columns:1fr 1fr}}
+.note{font-size:12px;color:var(--text-secondary)}
+.empty{padding:18px 8px;text-align:center;color:var(--text-secondary);font-size:13px}
+.empty .btn-row{justify-content:center;margin-top:12px}
+.kv{display:grid;grid-template-columns:repeat(2,1fr);grid-gap:8px;gap:8px}
+.cell{background:var(--bg-elevated);border:1px solid var(--border-hairline);border-radius:var(--radius-sm);padding:8px 10px;min-width:0}
+.cell .l{font-size:10px;font-weight:700;text-transform:uppercase;color:var(--text-muted);letter-spacing:.04em}
+.cell .v{font-size:13px;font-weight:800;margin-top:2px;word-wrap:break-word}
+.chk{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;padding:8px 0;border-top:1px solid var(--border-hairline)}
+.chk:first-child{border-top:none}
+.chk .m{min-width:0}
+.chk .n{font-size:12px;font-weight:700}
+.chk .d{font-size:11px;color:var(--text-secondary);word-wrap:break-word}
+.chips{display:flex;flex-wrap:wrap}
+.chip{margin:0 6px 6px 0;padding:3px 9px;border-radius:var(--radius-pill);background:var(--bg-elevated);border:1px solid var(--border-hairline);font-size:11px}
+.chip.on{border-color:var(--status-emerald);color:var(--status-emerald)}
+.chip.off{border-color:var(--status-amber);color:var(--status-amber)}
+.cmd{display:flex;align-items:stretch;margin-top:8px}
+.cmd pre{flex:1 1 auto;min-width:0;padding:10px 12px;border-radius:var(--radius-md) 0 0 var(--radius-md);background:var(--bg-void);
+  border:1px solid var(--border-hairline);font-size:12px;color:var(--accent-cyan);overflow-x:auto;white-space:pre}
+.cmd button{flex:0 0 auto;min-width:64px;min-height:44px;border-radius:0 var(--radius-md) var(--radius-md) 0;background:var(--bg-elevated);
+  border:1px solid var(--border-strong);border-left:none;font-size:12px;font-weight:700}
+details{margin-top:8px}
+summary{min-height:44px;line-height:44px;font-size:12px;color:var(--text-secondary);cursor:pointer}
+details pre{padding:10px;background:var(--bg-void);border:1px solid var(--border-hairline);border-radius:var(--radius-sm);font-size:10px;overflow:auto;max-height:240px}
+.errlist{margin:8px 0 0;padding:10px 12px 10px 28px;border-radius:var(--radius-md);background:var(--status-coral-soft);border:1px solid var(--status-coral);font-size:12px}
+
+/* sliders */
+.slider-wrap{margin-top:8px}
+.slider-label-row{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600}
+input[type="range"].metro-slider{-webkit-appearance:none;appearance:none;width:100%;height:44px;background:transparent;cursor:pointer;margin:0}
+input[type="range"].metro-slider::-webkit-slider-runnable-track{height:6px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-hairline)}
+input[type="range"].metro-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:26px;height:26px;border-radius:50%;
+  background:var(--accent-cyan);border:3px solid var(--bg-surface);box-shadow:0 2px 10px rgba(0,0,0,.4);margin-top:-11px}
+input[type="range"].metro-slider::-moz-range-track{height:6px;border-radius:6px;background:var(--bg-elevated)}
+input[type="range"].metro-slider::-moz-range-thumb{width:22px;height:22px;border-radius:50%;background:var(--accent-cyan);border:3px solid var(--bg-surface)}
+.progress-track{height:7px;width:100%;background:var(--bg-elevated);border-radius:999px;overflow:hidden;position:relative}
+.progress-fill{height:100%;width:0%;border-radius:999px;background:var(--status-emerald);transition:width 120ms linear,background-color 150ms}
+.progress-fill.amber{background:var(--status-amber)}
+.progress-fill.coral{background:var(--status-coral)}
+.progress-fill.cyan{background:var(--accent-cyan)}
+.gauge-marker{position:absolute;top:0;bottom:0;width:2px;background:var(--text-primary);opacity:.85;z-index:2}
+
+/* ===== 5. Capture (transparent: camera shows through) ===== */
+#view-capture{background:transparent}
+#view-capture.active{display:grid;grid-template-columns:1fr;grid-template-rows:1fr auto;grid-template-areas:"stage" "deck"}
+.capture-stage{grid-area:stage;position:relative;min-width:0;min-height:0;overflow:hidden;background:transparent}
+#capture-halo{position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;border:3px solid transparent;transition:border-color 140ms,box-shadow 140ms;z-index:6}
+#capture-halo.state-nominal{border-color:rgba(16,185,129,.6);box-shadow:inset 0 0 28px rgba(16,185,129,.22)}
+#capture-halo.state-hold{border-color:rgba(245,158,11,.75);box-shadow:inset 0 0 36px rgba(245,158,11,.28)}
+#capture-halo.state-blur{border-color:rgba(244,63,94,.92);box-shadow:inset 0 0 46px rgba(244,63,94,.42)}
+.telemetry-strip{position:absolute;top:10px;left:10px;right:10px;display:flex;align-items:center;overflow-x:auto;z-index:12}
+.telemetry-strip::-webkit-scrollbar{display:none}
+.tele-pill{min-height:44px;padding:0 12px;margin-right:6px;border-radius:var(--radius-pill);background:var(--bg-glass);border:1px solid var(--border-hairline);
+  font-size:12px;font-weight:700;display:inline-flex;align-items:center;white-space:nowrap;flex-shrink:0;color:var(--text-primary)}
+.tele-pill svg{width:18px;height:18px}
+.tele-pill .dot{width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px}
+.tele-pill.cyan{border-color:var(--accent-cyan);color:var(--accent-cyan)}
+.tele-pill.amber{border-color:var(--status-amber);color:var(--status-amber);background:var(--bg-glass-strong)}
+.tele-pill.emerald{border-color:var(--status-emerald);color:var(--status-emerald)}
+.tele-pill.coral{border-color:var(--status-coral);color:var(--status-coral)}
+.tele-pill.muted{color:var(--text-secondary)}
+html.demo .telemetry-strip{top:30px}
+#blur-alert-pill{position:absolute;top:70px;left:50%;-webkit-transform:translateX(-50%) translateY(-8px);transform:translateX(-50%) translateY(-8px);
+  opacity:0;pointer-events:none;padding:9px 18px;border-radius:var(--radius-pill);background:rgba(244,63,94,.94);color:#fff;font-size:13px;
+  font-weight:800;letter-spacing:.04em;box-shadow:0 8px 24px rgba(244,63,94,.45);transition:opacity 150ms,transform 150ms;z-index:15;white-space:nowrap}
+#blur-alert-pill.visible{opacity:1;-webkit-transform:translateX(-50%) translateY(0);transform:translateX(-50%) translateY(0)}
+html.demo #blur-alert-pill{top:90px}
+#hold-overlay{position:absolute;top:50%;left:50%;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);z-index:14;display:none;
+  text-align:center;padding:18px 26px;border-radius:var(--radius-lg);background:var(--bg-glass-strong);border:2px solid var(--status-amber);
+  max-width:calc(100% - 28px);pointer-events:none}
+#hold-overlay.visible{display:block}
+#hold-overlay .big{font-size:30px;font-weight:900;letter-spacing:.06em;color:var(--status-amber)}
+#hold-overlay .sub{font-size:12px;color:var(--text-secondary);margin-top:4px}
+.hud{position:absolute;bottom:10px;left:10px;width:calc(100% - 20px);max-width:340px;background:var(--bg-glass);border:1px solid var(--border-hairline);
+  border-radius:var(--radius-md);padding:9px 12px;z-index:10;pointer-events:none}
+.hud-row+.hud-row{margin-top:7px}
+.hud-head{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700;color:var(--text-secondary);margin-bottom:3px}
+.hud-head b{font-weight:800}
+#hint{font-size:11px;color:var(--text-secondary);margin-top:8px}
+.capture-deck{grid-area:deck;background:var(--bg-surface);border-top:1px solid var(--border-hairline);padding:10px 14px;z-index:16}
+.dur-group{display:flex;margin-bottom:10px}
+.dur-btn{flex:1 1 0;min-height:44px;min-width:44px;margin-right:6px;border-radius:var(--radius-md);background:var(--bg-elevated);
+  border:1px solid var(--border-hairline);color:var(--text-secondary);font-size:13px;font-weight:700}
+.dur-btn:last-child{margin-right:0}
+.dur-btn[aria-checked="true"]{background:var(--accent-cyan-soft);border-color:var(--accent-cyan);color:var(--accent-cyan)}
+.deck-row{display:flex;align-items:center;justify-content:space-between}
+html[data-hand="left"] .deck-row{flex-direction:row-reverse}
+.deck-slot{flex:1 1 0;display:flex;align-items:center}
+.deck-slot.r{justify-content:flex-end}
+html[data-hand="left"] .deck-slot.r{justify-content:flex-start}
+html[data-hand="left"] .deck-slot.l{justify-content:flex-end}
+.count-box{min-height:48px;padding:5px 12px;border-radius:var(--radius-md);background:var(--bg-elevated);border:1px solid var(--border-hairline);
+  display:flex;flex-direction:column;justify-content:center}
+.count-box .c{font-size:12px;font-weight:700;color:var(--text-secondary);white-space:nowrap}
+.count-box .c b{font-size:15px;color:var(--text-primary);margin-right:4px}
+.count-box .c.bad b{color:var(--status-coral)}
+.shutter-wrap{position:relative;width:96px;height:96px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.shutter-ring-svg{position:absolute;top:0;left:0;width:96px;height:96px;-webkit-transform:rotate(-90deg);transform:rotate(-90deg);pointer-events:none}
+.shutter-btn{width:84px;height:84px;border-radius:50%;background:var(--bg-elevated);border:2px solid var(--border-strong);display:flex;
+  align-items:center;justify-content:center;position:relative;z-index:2;box-shadow:0 6px 20px rgba(0,0,0,.35)}
+.shutter-core{width:64px;height:64px;border-radius:50%;background:var(--status-emerald);color:#03150e;font-size:13px;font-weight:900;letter-spacing:.04em;
+  display:flex;align-items:center;justify-content:center;transition:border-radius 180ms,background-color 180ms}
+.shutter-btn.rec .shutter-core{background:var(--status-coral);color:#fff;border-radius:18px}
+.shutter-btn.wait .shutter-core{background:var(--bg-surface);color:var(--text-secondary);border:2px dashed var(--border-strong)}
+.share-btn{min-width:56px;min-height:48px;padding:0 12px;border-radius:var(--radius-md);background:var(--bg-elevated);border:1px solid var(--border-hairline);
+  color:var(--text-secondary);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+.share-btn svg{margin-right:6px}
+@media (min-width:720px){
+  #view-capture.active{grid-template-columns:1fr 168px;grid-template-rows:1fr;grid-template-areas:"stage deck"}
+  html[data-hand="left"] #view-capture.active{grid-template-columns:168px 1fr;grid-template-areas:"deck stage"}
+  .capture-deck{border-top:none;border-left:1px solid var(--border-hairline);padding:10px;overflow-y:auto;display:flex;flex-direction:column;justify-content:space-between}
+  html[data-hand="left"] .capture-deck{border-left:none;border-right:1px solid var(--border-hairline)}
+  .dur-group{flex-wrap:wrap;margin-bottom:8px}
+  .dur-btn{flex:0 0 calc(50% - 3px);margin:0 6px 6px 0}
+  .dur-btn:nth-child(2n){margin-right:0}
+  .deck-row{flex-direction:column;justify-content:flex-start}
+  html[data-hand="left"] .deck-row{flex-direction:column}
+  .deck-slot,.deck-slot.r,html[data-hand="left"] .deck-slot.r,html[data-hand="left"] .deck-slot.l{flex:0 0 auto;width:100%;justify-content:center;margin-bottom:8px}
+  .count-box{width:100%;align-items:center}
+  .share-btn{width:100%}
+  .deck-slot.l{order:2}.shutter-wrap{order:1;margin-bottom:8px}.deck-slot.r{order:3}
+}
+@media (max-height:460px){.hud{padding:6px 10px;max-width:300px}.hud-row+.hud-row{margin-top:4px}#hint{display:none}.telemetry-strip{top:6px}
+  #blur-alert-pill{top:58px}#hold-overlay{padding:10px 20px}#hold-overlay .big{font-size:24px}}
+@media (max-height:460px) and (min-width:720px){html.demo .telemetry-strip{top:26px}}
+
+/* ===== 6. Calib ===== */
+.switch-row{display:flex;align-items:center;justify-content:space-between;min-height:48px;padding:6px 0;border-top:1px solid var(--border-hairline);margin-top:8px}
+.manifest{padding:12px;border-radius:var(--radius-md);background:var(--bg-void);border:1px solid var(--border-hairline);font-size:11px;line-height:1.5;
+  color:var(--accent-cyan);overflow-x:auto;white-space:pre}
+
+/* ===== 7. Toast ===== */
+#toast-container{position:absolute;top:14px;left:50%;-webkit-transform:translateX(-50%);transform:translateX(-50%);z-index:60;pointer-events:none;max-width:calc(100% - 28px)}
+html.demo #toast-container{top:34px}
+.toast{background:var(--bg-glass-strong);border:1px solid var(--accent-cyan);color:var(--text-primary);padding:10px 16px;border-radius:var(--radius-pill);
+  font-size:12px;font-weight:700;box-shadow:var(--shadow-elevated);margin-bottom:8px;text-align:center}
+</style>
+</head>
+<body>
+<div id="demo-backdrop" aria-hidden="true"></div>
+<div id="demo-banner" role="status">DEMO MODE - simulated telemetry, no device attached</div>
+<div id="app-shell">
+  <div id="toast-container" aria-live="polite"></div>
+  <main id="app-main">
+
+    <!-- CAPTURE -->
+    <section id="view-capture" class="view-panel active" aria-label="Capture">
+      <div class="capture-stage">
+        <div id="capture-halo"></div>
+        <div class="telemetry-strip">
+          <div class="tele-pill muted mono" id="pill-phase" role="status" aria-label="Capture phase"><span class="dot"></span><span id="phase-text">idle</span></div>
+          <div class="tele-pill muted mono" id="pill-exp" aria-label="Exposure and ISO"><span id="exp-text">-- ms | ISO --</span></div>
+          <div class="tele-pill amber" id="pill-nopreview" style="display:none" role="status"><span>YUV only, no preview</span></div>
+          <button class="tele-pill" id="btn-theme" aria-label="Toggle dark or outdoor daylight theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+          </button>
+          <button class="tele-pill" id="btn-hand" aria-label="Flip left or right handed layout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 16l-4-4 4-4M17 8l4 4-4 4M3 12h18"/></svg>
+            <span id="hand-text" style="margin-left:6px">R</span>
+          </button>
+        </div>
+
+        <div id="blur-alert-pill" role="alert">SLOW DOWN</div>
+        <div id="hold-overlay" role="status">
+          <div class="big">HOLD STILL</div>
+          <div class="sub mono" id="hold-sub">waiting for gyro</div>
+        </div>
+
+        <div class="hud">
+          <div class="hud-row">
+            <div class="hud-head"><span>GYRO |&omega;| vs STEADY</span><b class="mono" id="gyro-val">-- rad/s</b></div>
+            <div class="progress-track" role="progressbar" aria-label="Gyro magnitude against steady threshold" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="gyro-track">
+              <div class="progress-fill" id="gyro-fill"></div><div class="gauge-marker" id="gyro-marker" style="left:12.5%"></div>
+            </div>
+          </div>
+          <div class="hud-row">
+            <div class="hud-head"><span>PREDICTED BLUR vs LIMIT</span><b class="mono" id="blur-val">-- px</b></div>
+            <div class="progress-track" role="progressbar" aria-label="Predicted blur against limit" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="blur-track">
+              <div class="progress-fill" id="blur-fill"></div><div class="gauge-marker" style="left:50%"></div>
+            </div>
+          </div>
+          <div class="hud-row">
+            <div class="hud-head"><span>RECORDING</span><b class="mono" id="rec-val">-- / -- s</b></div>
+            <div class="progress-track" role="progressbar" aria-label="Recording progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="rec-track">
+              <div class="progress-fill cyan" id="rec-fill"></div>
+            </div>
+          </div>
+          <div id="hint">Pick a duration and press Scan.</div>
+        </div>
+      </div>
+
+      <div class="capture-deck">
+        <div class="dur-group" role="radiogroup" aria-label="Scan duration">
+          <button class="dur-btn" role="radio" aria-checked="false" data-dur="5" aria-label="5 seconds">5 s</button>
+          <button class="dur-btn" role="radio" aria-checked="true" data-dur="10" aria-label="10 seconds">10 s</button>
+          <button class="dur-btn" role="radio" aria-checked="false" data-dur="20" aria-label="20 seconds">20 s</button>
+          <button class="dur-btn" role="radio" aria-checked="false" data-dur="30" aria-label="30 seconds">30 s</button>
+        </div>
+        <div class="deck-row">
+          <div class="deck-slot l">
+            <div class="count-box" role="status" aria-label="Blurry and dropped frame counts">
+              <span class="c" id="cnt-blurry"><b class="mono">--</b>blurry</span>
+              <span class="c" id="cnt-dropped"><b class="mono">--</b>dropped</span>
+            </div>
+          </div>
+          <div class="shutter-wrap">
+            <svg class="shutter-ring-svg" viewBox="0 0 96 96" aria-hidden="true">
+              <circle cx="48" cy="48" r="44" fill="none" stroke="rgba(148,163,184,.25)" stroke-width="4"/>
+              <circle id="ring" cx="48" cy="48" r="44" fill="none" stroke="#10B981" stroke-width="4" stroke-linecap="round" stroke-dasharray="276.46" stroke-dashoffset="276.46"/>
+            </svg>
+            <button id="btn-scan" class="shutter-btn" aria-label="Start scan"><span class="shutter-core" id="scan-core">SCAN</span></button>
+          </div>
+          <div class="deck-slot r">
+            <button class="share-btn" id="btn-share-cap" aria-label="Share report">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></svg>
+              <span>Share</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSPECT -->
+    <section id="view-inspect" class="view-panel opaque scroll-view" aria-label="Device and camera capabilities">
+      <div class="view-header">
+        <div><h1>Device &amp; camera capabilities</h1><p id="insp-sub">From the last probe report. Nothing is simulated.</p></div>
+        <div class="btn-row">
+          <button class="primary-btn" id="btn-devreport" aria-label="Device report">Device report</button>
+        </div>
+      </div>
+      <div id="inspect-body"></div>
+    </section>
+
+    <!-- RECONSTRUCT -->
+    <section id="view-reconstruct" class="view-panel opaque scroll-view" aria-label="Last scan quality and host reconstruction">
+      <div class="view-header">
+        <div><h1>Last scan &amp; reconstruction</h1><p>Reconstruction runs on the host in Python, not on this phone.</p></div>
+        <div class="btn-row"><button class="primary-btn" id="btn-share-rec" aria-label="Share report">Share report</button></div>
+      </div>
+      <div id="recon-body"></div>
+    </section>
+
+    <!-- RIG & CALIB -->
+    <section id="view-calib" class="view-panel opaque scroll-view" aria-label="Rig parameters and device profile preview">
+      <div class="view-header">
+        <div><h1>Rig &amp; Calib</h1><p>Parameters feed the checks and the profile preview below.</p></div>
+        <div class="btn-row">
+          <button class="secondary-btn" id="btn-load-probe" aria-label="Load focal length and exposure from last report">Load from last report</button>
+          <button class="secondary-btn" id="btn-copy-json" aria-label="Copy profile JSON">Copy JSON</button>
+        </div>
+      </div>
+      <div class="cards two">
+        <div class="card">
+          <div class="card-header"><h2 class="card-title">Editable parameters</h2><span class="badge badge-cyan mono">LIVE</span></div>
+          <div id="sliders"></div>
+          <div class="switch-row">
+            <div><div style="font-weight:700;font-size:12px">Display</div><div class="note">Theme and thumb layout (also on the Capture strip)</div></div>
+            <div class="btn-row" style="flex-wrap:nowrap">
+              <button class="secondary-btn" id="btn-theme2" aria-label="Toggle theme" style="min-height:44px;padding:0 12px">Theme</button>
+              <button class="secondary-btn" id="btn-hand2" aria-label="Flip handedness" style="min-height:44px;padding:0 12px">Hand</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h2 class="card-title">Invariants (computed)</h2><span class="badge badge-cyan mono" id="inv-badge">--</span></div>
+          <div id="invariants"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header"><h2 class="card-title">Device profile JSON</h2><span class="badge badge-amber">preview: profiles are applied on the host</span></div>
+        <pre class="manifest mono" id="manifest" aria-label="Device profile JSON preview"></pre>
+      </div>
+    </section>
+  </main>
+
+  <nav id="app-nav" aria-label="Primary views">
+    <button class="nav-btn active" data-view="capture" aria-label="Capture" aria-current="page">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg><span>Capture</span></button>
+    <button class="nav-btn" data-view="inspect" aria-label="Inspect">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span>Inspect</span></button>
+    <button class="nav-btn" data-view="reconstruct" aria-label="Reconstruct">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg><span>Reconstruct</span></button>
+    <button class="nav-btn" data-view="calib" aria-label="Rig and calibration">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg><span>Rig &amp; Calib</span></button>
+  </nav>
+</div>
+
+<script>
+/* WebViews older than Chromium 49 lack CSS custom properties, which the theme needs: hand over to the native UI. */
+(function () {
+  var ok = window.CSS && CSS.supports && CSS.supports("--a", "0");
+  if (!ok && window.Android && window.Android.nativeUi) { try { window.Android.nativeUi(); } catch (e) { /* stay */ } }
+})();
+(function () {
+  "use strict";
+
+  /* ---------- helpers (old-WebView-safe: arrays only, no optional chaining) ---------- */
+  function $(id) { return document.getElementById(id); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function setText(el, t) { if (el && el.textContent !== t) { el.textContent = t; } }
+  function num(v) { return (typeof v === "number" && isFinite(v)) ? v : null; }
+  function fmt(v, d, unit) { var n = num(v); return n === null ? "--" : n.toFixed(d) + (unit || ""); }
+  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+  function present(v) {
+    if (v === null || v === undefined || v === false || v === "") { return false; }
+    if (Array.isArray(v)) { return v.length > 0; }
+    if (typeof v === "object") { return Object.keys(v).length > 0; }
+    return true;
+  }
+  function store(k, v) {
+    try {
+      if (v === undefined) { return window.localStorage.getItem("scan3d." + k); }
+      window.localStorage.setItem("scan3d." + k, String(v));
+    } catch (e) { /* storage may be unavailable */ }
+    return null;
+  }
+  function badge(kind, text) {
+    var cls = { ok: "emerald", warn: "amber", bad: "coral", info: "cyan" }[kind] || "cyan";
+    return '<span class="badge badge-' + cls + '">' + esc(text) + "</span>";
+  }
+  function toast(msg) {
+    var c = $("toast-container"), d = document.createElement("div");
+    d.className = "toast"; d.textContent = msg; c.appendChild(d);
+    setTimeout(function () { if (d.parentNode) { d.parentNode.removeChild(d); } }, 2600);
+  }
+  function copyText(txt) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () { toast("Copied"); }, function () { toast("Copy failed"); });
+        return;
+      }
+    } catch (e) { /* fall through */ }
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      var ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      toast(ok ? "Copied" : "Copy not available");
+    } catch (e2) { toast("Copy not available"); }
+  }
+  function basename(p) { var s = String(p || ""); return s.split("/").pop().split("\\").pop(); }
+
+  /* ---------- bridge: real Android, or clearly labelled DEMO ---------- */
+  var hasAndroid = (typeof window.Android !== "undefined" && window.Android !== null);
+  var demo = !hasAndroid;
+  if (demo) { document.documentElement.className += " demo"; }
+
+  var bridge = {
+    startScan: function (ms) { if (demo) { demoStart(ms); return; } try { window.Android.startScan(ms | 0); } catch (e) { toast("startScan failed"); } },
+    deviceReport: function () { if (demo) { demoDeviceReport(); return; } try { window.Android.deviceReport(); } catch (e) { toast("deviceReport failed"); } },
+    share: function () { if (demo) { toast("DEMO: nothing to share"); return; } try { window.Android.share(); } catch (e) { toast("share failed"); } },
+    lastReport: function () { if (demo) { return ""; } try { return String(window.Android.lastReport() || ""); } catch (e) { return ""; } },
+    appVersion: function () { if (demo) { return "demo"; } try { return String(window.Android.appVersion() || ""); } catch (e) { return ""; } }
+  };
+
+  /* ---------- state ---------- */
+  var S = {
+    view: "capture", durS: 10, phase: null, lockUntil: 0, lastTele: 0, tele: null,
+    scan: null, device: null, last: null, dropped: null,
+    rig: { fpx: 1000, expMs: 8, fps: 30, blurLimit: 1.5, steady: 0.05, omega: 0.1 }
+  };
+
+  /* ---------- theme / hand ---------- */
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t); store("theme", t);
+  }
+  function toggleTheme() {
+    var t = document.documentElement.getAttribute("data-theme") === "dark" ? "daylight" : "dark";
+    applyTheme(t); toast(t === "daylight" ? "Outdoor daylight theme" : "Dark theme");
+  }
+  function applyHand(h) {
+    document.documentElement.setAttribute("data-hand", h); store("hand", h);
+    setText($("hand-text"), h === "left" ? "L" : "R");
+  }
+  function toggleHand() {
+    var h = document.documentElement.getAttribute("data-hand") === "right" ? "left" : "right";
+    applyHand(h); toast(h === "left" ? "Left-handed layout" : "Right-handed layout");
+  }
+  $("btn-theme").onclick = toggleTheme; $("btn-theme2").onclick = toggleTheme;
+  $("btn-hand").onclick = toggleHand; $("btn-hand2").onclick = toggleHand;
+
+  /* ---------- navigation ---------- */
+  function switchView(v) {
+    S.view = v;
+    $$(".view-panel").forEach(function (p) { p.classList.toggle("active", p.id === "view-" + v); });
+    $$(".nav-btn").forEach(function (b) {
+      var on = b.getAttribute("data-view") === v;
+      b.classList.toggle("active", on);
+      if (on) { b.setAttribute("aria-current", "page"); } else { b.removeAttribute("aria-current"); }
+    });
+  }
+  $$(".nav-btn").forEach(function (b) { b.onclick = function () { switchView(b.getAttribute("data-view")); }; });
+
+  /* ---------- capture: duration + scan ---------- */
+  function setDuration(s) {
+    S.durS = s; store("dur", s);
+    $$(".dur-btn").forEach(function (b) { b.setAttribute("aria-checked", String(Number(b.getAttribute("data-dur")) === s)); });
+    renderScanButton();
+  }
+  $$(".dur-btn").forEach(function (b) { b.onclick = function () { setDuration(Number(b.getAttribute("data-dur"))); }; });
+
+  function isBusy() { return (S.phase && S.phase !== "idle") || Date.now() < S.lockUntil; }
+  $("btn-scan").onclick = function () {
+    if (isBusy()) { return; }
+    S.lockUntil = Date.now() + 2500;
+    bridge.startScan(S.durS * 1000);
+    renderScanButton();
+  };
+  $("btn-devreport").onclick = function () { toast("Probing device..."); bridge.deviceReport(); };
+  $("btn-share-cap").onclick = function () { bridge.share(); };
+  $("btn-share-rec").onclick = function () { bridge.share(); };
+
+  var PHASE_HINT = {
+    "idle": "Pick a duration and press Scan.",
+    "opening camera": "Opening camera...",
+    "converging AE/AF/AWB": "Letting exposure, focus and white balance settle. Keep the target in view.",
+    "hold still": "Hold still until gyro is below the steady threshold.",
+    "recording": "Recording. Move slowly and smoothly; slow down if blur turns red.",
+    "finishing": "Finishing and writing the MCAP file..."
+  };
+  var PHASE_KIND = { "idle": "muted", "opening camera": "cyan", "converging AE/AF/AWB": "cyan", "hold still": "amber", "recording": "emerald", "finishing": "cyan" };
+
+  function renderScanButton() {
+    var btn = $("btn-scan"), core = $("scan-core"), rec = (S.phase === "recording"), busy = isBusy();
+    btn.className = "shutter-btn" + (rec ? " rec" : (busy ? " wait" : ""));
+    btn.disabled = busy;
+    btn.setAttribute("aria-label", busy ? "Scan in progress" : "Start " + S.durS + " second scan");
+    var t = S.tele, txt = busy ? "..." : "SCAN";
+    if (rec && t && num(t.recording_ms) !== null) { txt = (t.recording_ms / 1000).toFixed(1) + "s"; }
+    else if (rec) { txt = "REC"; }
+    setText(core, txt);
+  }
+
+  /* ---------- capture: telemetry ---------- */
+  function renderTelemetry(t) {
+    var phase = (typeof t.phase === "string") ? t.phase : null;
+    S.phase = phase; S.tele = t; S.lastTele = Date.now();
+    if (phase !== "idle") { S.lockUntil = 0; }
+    var pill = $("pill-phase");
+    pill.className = "tele-pill mono " + (PHASE_KIND[phase] || "muted");
+    setText($("phase-text"), phase || "no data");
+
+    var e = num(t.exposure_ms), iso = num(t.iso);
+    setText($("exp-text"), (e === null ? "--" : e.toFixed(1)) + " ms | ISO " + (iso === null ? "--" : Math.round(iso)));
+    $("pill-nopreview").style.display = (t.preview === false) ? "inline-flex" : "none";
+
+    /* gyro gauge against the steady threshold */
+    var thr = num(t.steady_threshold_rad_s); if (thr === null || thr <= 0) { thr = 0.05; }
+    var w = num(t.w_rad_s), gmax = thr * 8;
+    var gf = $("gyro-fill");
+    gf.style.width = (w === null ? 0 : clamp(w / gmax, 0, 1) * 100) + "%";
+    gf.className = "progress-fill" + ((w !== null && w > thr) ? " amber" : "");
+    $("gyro-marker").style.left = (thr / gmax * 100) + "%";
+    $("gyro-track").setAttribute("aria-valuenow", String(Math.round(w === null ? 0 : clamp(w / gmax, 0, 1) * 100)));
+    var gv = $("gyro-val");
+    setText(gv, fmt(w, 3, " rad/s") + " (<" + thr.toFixed(2) + ")");
+    gv.style.color = (w !== null && w > thr) ? "var(--status-amber)" : "var(--status-emerald)";
+
+    /* blur gauge against the limit */
+    var lim = num(t.blur_limit_px); if (lim === null || lim <= 0) { lim = 1.5; }
+    var b = num(t.blur_px), over = (b !== null && b > lim);
+    var bf = $("blur-fill");
+    bf.style.width = (b === null ? 0 : clamp(b / (lim * 2), 0, 1) * 100) + "%";
+    bf.className = "progress-fill" + (over ? " coral" : "");
+    $("blur-track").setAttribute("aria-valuenow", String(Math.round(b === null ? 0 : clamp(b / (lim * 2), 0, 1) * 100)));
+    var bv = $("blur-val");
+    setText(bv, fmt(b, 2, " px") + " (limit " + lim.toFixed(1) + ")" + (over ? " SLOW DOWN" : ""));
+    bv.style.color = over ? "var(--status-coral)" : "var(--text-primary)";
+    var recording = (phase === "recording");
+    $("blur-alert-pill").className = (over && recording) ? "visible" : "";
+
+    /* hold still */
+    var hold = (phase === "hold still");
+    $("hold-overlay").className = hold ? "visible" : "";
+    if (hold) { setText($("hold-sub"), "|w| " + fmt(w, 3) + " rad/s, need under " + thr.toFixed(2)); }
+
+    /* halo */
+    var halo = "";
+    if (recording) { halo = over ? "state-blur" : "state-nominal"; } else if (hold) { halo = "state-hold"; }
+    $("capture-halo").className = halo;
+
+    /* recording progress */
+    var rm = num(t.recording_ms), dm = num(t.duration_ms), frac = (rm !== null && dm !== null && dm > 0) ? clamp(rm / dm, 0, 1) : 0;
+    $("rec-fill").style.width = (frac * 100) + "%";
+    $("rec-track").setAttribute("aria-valuenow", String(Math.round(frac * 100)));
+    setText($("rec-val"), (rm === null || dm === null) ? "-- / -- s" : (rm / 1000).toFixed(1) + " / " + (dm / 1000).toFixed(1) + " s");
+    $("ring").setAttribute("stroke-dashoffset", String(276.46 * (1 - frac)));
+
+    /* counters */
+    var bl = num(t.blurry_frames);
+    $("cnt-blurry").className = "c" + ((bl !== null && bl > 0) ? " bad" : "");
+    $("cnt-blurry").innerHTML = "<b class=\"mono\">" + (bl === null ? "--" : bl) + "</b>blurry";
+    $("cnt-dropped").innerHTML = "<b class=\"mono\">" + (S.dropped === null ? "--" : S.dropped) + "</b>dropped (last scan)";
+
+    setText($("hint"), PHASE_HINT[phase] || "Waiting for telemetry.");
+    renderScanButton();
+  }
+
+  /* staleness: native side stopped sending */
+  setInterval(function () {
+    if (S.lastTele && Date.now() - S.lastTele > 2000 && S.phase !== null) {
+      S.phase = null; S.tele = null;
+      var p = $("pill-phase"); p.className = "tele-pill mono muted"; setText($("phase-text"), "no telemetry");
+      $("capture-halo").className = ""; $("hold-overlay").className = ""; $("blur-alert-pill").className = "";
+      setText($("hint"), "No telemetry from the app.");
+      renderScanButton();
+    }
+  }, 1000);
+
+  /* ---------- reports ---------- */
+  function parseReport(o) {
+    if (typeof o === "string") { try { return JSON.parse(o); } catch (e) { return null; } }
+    return (o && typeof o === "object") ? o : null;
+  }
+  function ingestReport(r) {
+    if (!r) { return; }
+    S.last = r;
+    if (r.device) { S.device = r.device; }
+    if (r.session || num(r.frames) !== null || r.mcap) {
+      S.scan = r;
+      S.dropped = num(r.dropped_frames);
+    }
+    renderInspect(); renderRecon(); renderCalib();
+  }
+  function onReport(o) {
+    var r = parseReport(o);
+    if (!r) { toast("Report could not be parsed"); return; }
+    ingestReport(r);
+    var bad = (r.status && String(r.status).toLowerCase() !== "ok" && String(r.status).toLowerCase() !== "success");
+    toast((r.action || "report") + ": " + (r.status || "received") + (bad ? " (see Reconstruct)" : ""));
+    if (S.tele) { renderTelemetry(S.tele); }
+  }
+
+  /* ---------- inspect ---------- */
+  var HW_NAMES = { 0: "LIMITED", 1: "FULL", 2: "LEGACY", 3: "LEVEL_3", 4: "EXTERNAL" };
+  var TS_NAMES = { 0: "UNKNOWN", 1: "REALTIME" };
+  function norm(v, map) {
+    if (typeof v === "number") { return map[v] || String(v); }
+    return (v === null || v === undefined || v === "") ? "UNKNOWN" : String(v).toUpperCase().replace(/^INFO_SUPPORTED_HARDWARE_LEVEL_/, "").replace(/^SENSOR_INFO_TIMESTAMP_SOURCE_/, "");
+  }
+  function chk(name, kind, label, detail) {
+    return '<div class="chk"><div class="m"><div class="n">' + esc(name) + '</div><div class="d">' + esc(detail || "") + "</div></div>" + badge(kind, label) + "</div>";
+  }
+  function sensorLabel(s) {
+    if (typeof s === "string") { return s; }
+    if (s && typeof s === "object") {
+      var name = s.name || s.type || s.type_name || "sensor", extra = [];
+      if (s.type && s.name && s.type !== s.name) { extra.push(s.type); }
+      var hz = num(s.max_rate_hz) !== null ? s.max_rate_hz : (num(s.rate_hz) !== null ? s.rate_hz : null);
+      if (hz !== null) { extra.push(hz + " Hz"); }
+      if (s.vendor) { extra.push(s.vendor); }
+      return name + (extra.length ? " (" + extra.join(", ") + ")" : "");
+    }
+    return String(s);
+  }
+  function renderInspect() {
+    var el = $("inspect-body"), d = S.device;
+    var ver = bridge.appVersion();
+    if (!d) {
+      el.innerHTML = '<div class="card"><div class="empty">No probe report yet.<br>Run a device report to read camera and IMU capabilities from this phone.' +
+        '<div class="btn-row"><button class="primary-btn" id="btn-devreport2">Device report</button></div></div></div>';
+      var b = $("btn-devreport2"); if (b) { b.onclick = $("btn-devreport").onclick; }
+      return;
+    }
+    var h = '<div class="card"><div class="card-header"><h2 class="card-title">Device</h2>' + (ver ? badge("info", "app " + ver) : "") + "</div>" +
+      '<div class="kv"><div class="cell"><div class="l">Manufacturer</div><div class="v">' + esc(d.manufacturer || "--") + '</div></div>' +
+      '<div class="cell"><div class="l">Model</div><div class="v">' + esc(d.model || "--") + '</div></div>' +
+      '<div class="cell"><div class="l">Android SDK</div><div class="v mono">' + esc(d.sdk_int === undefined || d.sdk_int === null ? "--" : d.sdk_int) + "</div></div>" +
+      '<div class="cell"><div class="l">Cameras</div><div class="v mono">' + (d.cameras ? Object.keys(d.cameras).length : 0) + "</div></div></div></div>";
+
+    var cams = d.cameras || {}, ids = Object.keys(cams);
+    h += '<div class="cards two" style="margin-top:14px">';
+    ids.forEach(function (id) {
+      var c = cams[id] || {}, hw = norm(c.hardware_level, HW_NAMES), ts = norm(c.timestamp_source, TS_NAMES);
+      var hwk = (hw === "FULL" || hw === "LEVEL_3") ? "ok" : (hw === "LEGACY" ? "bad" : "warn");
+      var tsk = (ts === "REALTIME") ? "ok" : "warn";
+      var hasK = present(c.intrinsic_calibration), hasD = present(c.lens_distortion);
+      var caps = Array.isArray(c.capabilities) ? c.capabilities : [];
+      var capsU = caps.map(function (x) { return String(x).toUpperCase(); });
+      var manual = capsU.indexOf("MANUAL_SENSOR") >= 0;
+      h += '<div class="card"><div class="card-header"><h2 class="card-title">Camera ' + esc(id) + "</h2>" + badge("info", c.facing === undefined || c.facing === null ? "facing ?" : String(c.facing)) + "</div>";
+      h += chk("Hardware level", hwk, (hwk === "ok" ? "PASS " : (hwk === "bad" ? "FAIL " : "WARN ")) + hw, hw === "LEGACY" ? "LEGACY gives no manual sensor control guarantees" : "");
+      h += chk("Timestamp source", tsk, (tsk === "ok" ? "PASS " : "WARN ") + ts, ts === "REALTIME" ? "Frame times share the sensor-event clock" : "Camera and IMU clock alignment is not guaranteed; estimate the offset");
+      h += chk("Intrinsics", hasK ? "ok" : "warn", hasK ? "PASS present" : "WARN missing", hasK ? "Factory intrinsic_calibration reported" : "No factory intrinsics: run scan3d calibrate");
+      h += chk("Lens distortion", hasD ? "ok" : "warn", hasD ? "PASS present" : "WARN missing", hasD ? "Distortion coefficients reported" : "Needs ChArUco calibration: scan3d calibrate");
+      h += chk("Manual sensor", manual ? "ok" : "warn", manual ? "PASS" : "WARN", manual ? "Exposure and ISO can be locked" : "MANUAL_SENSOR not listed");
+      h += '<div style="margin-top:8px" class="chips">';
+      caps.forEach(function (x) { h += '<span class="chip">' + esc(x) + "</span>"; });
+      if (!caps.length) { h += '<span class="note">No capabilities listed</span>'; }
+      h += "</div><details><summary>Raw camera JSON</summary><pre class=\"mono\">" + esc(JSON.stringify(c, null, 1)) + "</pre></details></div>";
+    });
+    if (!ids.length) { h += '<div class="card"><div class="empty">Report lists no cameras.</div></div>'; }
+    h += "</div>";
+
+    var sens = Array.isArray(d.sensors) ? d.sensors : [];
+    var blob = JSON.stringify(sens).toLowerCase();
+    var gy = blob.indexOf("gyro") >= 0, ac = blob.indexOf("accel") >= 0;
+    h += '<div class="card" style="margin-top:14px"><div class="card-header"><h2 class="card-title">IMU sensors</h2>' +
+      badge((gy && ac) ? "ok" : "warn", (gy && ac) ? "PASS gyro + accel" : "WARN " + (!gy ? "no gyro" : "no accel")) + "</div>";
+    h += '<div class="chips">';
+    sens.forEach(function (s) {
+      var t = JSON.stringify(s).toLowerCase(), imu = (t.indexOf("gyro") >= 0 || t.indexOf("accel") >= 0);
+      h += '<span class="chip ' + (imu ? "on" : "") + '">' + esc(sensorLabel(s)) + "</span>";
+    });
+    if (!sens.length) { h += '<span class="note">No sensors listed</span>'; }
+    h += "</div></div>";
+    el.innerHTML = h;
+    setText($("insp-sub"), "From the last probe report" + (S.last && S.last.run_id ? " (" + S.last.run_id + ")" : "") + ".");
+  }
+
+  /* ---------- reconstruct ---------- */
+  var THERMAL = ["NONE", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN"];
+  function cmdBlock(txt) {
+    return '<div class="cmd"><pre class="mono">' + esc(txt) + '</pre><button data-copy="' + esc(txt) + '" aria-label="Copy command">Copy</button></div>';
+  }
+  function lock(name, v) { return '<span class="chip ' + (v === true ? "on" : (v === false ? "off" : "")) + '">' + esc(name) + " " + (v === true ? "locked" : (v === false ? "auto" : "?")) + "</span>"; }
+  function renderRecon() {
+    var el = $("recon-body"), r = S.scan;
+    if (!r) {
+      el.innerHTML = '<div class="card"><div class="empty">No scan report yet.<br>Run a scan on the Capture tab; the quality summary appears here when it finishes.</div></div>';
+      return;
+    }
+    var ses = r.session || {}, ctl = ses.controls || {}, st = r.steady || {};
+    var frames = num(r.frames), dr = num(r.dropped_frames), bl = num(r.blurry_frames);
+    var okStatus = (String(r.status || "").toLowerCase() === "ok" || String(r.status || "").toLowerCase() === "success");
+    var th = ses.thermal_status, thName = (typeof th === "number") ? (THERMAL[th] || String(th)) : (th ? String(th).toUpperCase() : "UNKNOWN");
+    var thKind = (thName === "NONE" || thName === "LIGHT") ? "ok" : ((thName === "UNKNOWN" || thName === "MODERATE") ? "warn" : "bad");
+    var allLocks = (ctl.ae_lock === true && ctl.af_lock === true && ctl.awb_lock === true);
+    var pct = (frames && bl !== null) ? Math.round(bl / frames * 100) : null;
+    var h = '<div class="card"><div class="card-header"><h2 class="card-title">Quality summary</h2>' +
+      badge(okStatus ? "ok" : "bad", String(r.status || "unknown").toUpperCase()) + "</div>";
+    h += '<div class="kv"><div class="cell"><div class="l">Frames</div><div class="v mono">' + (frames === null ? "--" : frames) + "</div></div>" +
+      '<div class="cell"><div class="l">Resolution</div><div class="v mono">' + (num(ses.width) && num(ses.height) ? ses.width + "x" + ses.height : "--") + "</div></div>" +
+      '<div class="cell"><div class="l">Run</div><div class="v mono">' + esc(r.run_id || "--") + "</div></div>" +
+      '<div class="cell"><div class="l">Clock offset</div><div class="v mono">' + (num(ses.camera_clock_offset_ns) !== null ? (ses.camera_clock_offset_ns / 1e6).toFixed(3) + " ms" : "n/a") + "</div></div></div>";
+    h += '<div style="margin-top:8px">' +
+      chk("Dropped frames", dr === 0 ? "ok" : (dr === null ? "info" : "warn"), dr === null ? "?" : (dr === 0 ? "PASS 0" : "WARN " + dr), "") +
+      chk("Blurry frames", bl === 0 ? "ok" : (bl === null ? "info" : "warn"), bl === null ? "?" : (bl === 0 ? "PASS 0" : "WARN " + bl), pct === null ? "" : pct + "% of frames exceeded the blur limit") +
+      chk("Steady gate", st.passed === true ? "ok" : (st.passed === false ? "warn" : "info"), st.passed === true ? "PASS" : (st.passed === false ? "WARN not steady" : "?"),
+        "waited " + (num(st.waited_ms) !== null ? st.waited_ms + " ms" : "--") + ", gyro " + (num(st.gyro) !== null ? st.gyro.toFixed(3) + " rad/s" : (st.gyro ? JSON.stringify(st.gyro) : "--"))) +
+      chk("AE/AF/AWB locks", allLocks ? "ok" : "warn", allLocks ? "PASS all locked" : "WARN not all locked", "") +
+      chk("Thermal", thKind, (thKind === "ok" ? "PASS " : (thKind === "warn" ? "WARN " : "FAIL ")) + thName, "Android thermal status at scan end") + "</div>";
+    h += '<div class="chips" style="margin-top:8px">' + lock("AE", ctl.ae_lock) + lock("AF", ctl.af_lock) + lock("AWB", ctl.awb_lock) +
+      '<span class="chip">OIS ' + esc(ctl.ois === undefined || ctl.ois === null ? "?" : ctl.ois) + "</span>" +
+      '<span class="chip">NR ' + esc(ctl.noise_reduction === undefined || ctl.noise_reduction === null ? "?" : ctl.noise_reduction) + "</span>" +
+      '<span class="chip">edge ' + esc(ctl.edge === undefined || ctl.edge === null ? "?" : ctl.edge) + "</span>" +
+      '<span class="chip">exp ' + (num(ctl.exposure_ns) !== null ? (ctl.exposure_ns / 1e6).toFixed(2) + " ms" : "?") + "</span>" +
+      '<span class="chip">ISO ' + (num(ctl.iso) !== null ? ctl.iso : "?") + "</span></div>";
+    if (Array.isArray(r.errors) && r.errors.length) {
+      h += '<ul class="errlist">' + r.errors.map(function (e) { return "<li>" + esc(typeof e === "string" ? e : JSON.stringify(e)) + "</li>"; }).join("") + "</ul>";
+    }
+    h += "</div>";
+
+    var m = r.mcap ? String(r.mcap) : "", f = basename(m);
+    h += '<div class="card" style="margin-top:14px"><div class="card-header"><h2 class="card-title">Reconstruct on the host</h2>' + badge("info", "Python / desktop") + "</div>";
+    if (m) {
+      h += '<div class="note">1. Pull the MCAP from the phone</div>' + cmdBlock('adb pull "' + m + '" .') +
+        '<div class="note" style="margin-top:10px">2. Run reconstruction</div>' + cmdBlock("scan3d reconstruct " + f + " --out out/");
+    } else {
+      h += '<div class="note">The report has no MCAP path, so there is nothing to pull.</div>';
+    }
+    h += '<div class="note" style="margin-top:10px">Lens distortion missing on Inspect? Calibrate first:</div>' + cmdBlock("scan3d calibrate");
+    h += "</div>";
+    el.innerHTML = h;
+    $$("[data-copy]", el).forEach(function (b) { b.onclick = function () { copyText(b.getAttribute("data-copy")); }; });
+  }
+
+  /* ---------- calib: sliders, invariants, manifest ---------- */
+  var SL = [
+    { k: "fpx", name: "Focal length f (px)", min: 300, max: 3500, step: 10, d: 0, u: " px" },
+    { k: "expMs", name: "Exposure time", min: 0.5, max: 40, step: 0.5, d: 1, u: " ms" },
+    { k: "fps", name: "Frame rate", min: 10, max: 60, step: 1, d: 0, u: " fps" },
+    { k: "blurLimit", name: "Blur limit", min: 0.5, max: 4, step: 0.1, d: 1, u: " px" },
+    { k: "steady", name: "Steady threshold |w|", min: 0.01, max: 0.2, step: 0.01, d: 2, u: " rad/s" },
+    { k: "omega", name: "Operating |w| (what-if)", min: 0, max: 1, step: 0.01, d: 2, u: " rad/s" }
+  ];
+  function buildSliders() {
+    var h = "";
+    SL.forEach(function (s) {
+      h += '<div class="slider-wrap"><div class="slider-label-row"><span>' + esc(s.name) + '</span><span class="mono" style="color:var(--accent-cyan)" id="v-' + s.k + '"></span></div>' +
+        '<input class="metro-slider" type="range" id="s-' + s.k + '" min="' + s.min + '" max="' + s.max + '" step="' + s.step + '" value="' + S.rig[s.k] + '" aria-label="' + esc(s.name) + '" /></div>';
+    });
+    $("sliders").innerHTML = h;
+    SL.forEach(function (s) {
+      var inp = $("s-" + s.k);
+      var fn = function () { S.rig[s.k] = parseFloat(inp.value); store("rig." + s.k, S.rig[s.k]); renderCalib(); };
+      inp.oninput = fn; inp.onchange = fn;
+    });
+  }
+  function profile() {
+    var R = S.rig, tS = R.expMs / 1000, d = S.device, c = null, id = null;
+    if (d && d.cameras) { var ks = Object.keys(d.cameras); if (ks.length) { id = ks[0]; c = d.cameras[id]; } }
+    var ses = S.scan && S.scan.session ? S.scan.session : {};
+    // Same shape as profiles/*.json that `scan3d reconstruct --profile` reads; capture settings are not part of it.
+    var w = num(ses.width), hgt = num(ses.height), model = d && d.model ? String(d.model) : "phone";
+    var cams = {};
+    cams[id || "0"] = {
+      width: w, height: hgt, fx: R.fpx, fy: R.fpx,
+      cx: w ? (w - 1) / 2 : null, cy: hgt ? (hgt - 1) / 2 : null,
+      convention: "OpenCV (pixel centres at integer coordinates)"
+    };
+    return {
+      name: model.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      description: "Preview from the app (principal point assumed at the image centre). Profiles are applied on the host; replace with `scan3d calibrate` output for metric work.",
+      source: "scan3d app Rig & Calib sliders" + (c && c.timestamp_source ? "; camera timestamp source " + norm(c.timestamp_source, TS_NAMES) : ""),
+      cameras: cams
+    };
+  }
+  function renderCalib() {
+    var R = S.rig, tS = R.expMs / 1000;
+    SL.forEach(function (s) {
+      setText($("v-" + s.k), R[s.k].toFixed(s.d) + s.u);
+      var inp = $("s-" + s.k); if (inp && document.activeElement !== inp) { inp.value = R[s.k]; }
+    });
+    var blur = R.omega * R.fpx * tS, wmax = R.blurLimit / (R.fpx * tS), steadyBlur = R.steady * R.fpx * tS, period = 1000 / R.fps;
+    var inv = [
+      { n: "Blur bound |w| * f * t <= limit", d: blur.toFixed(2) + " px vs " + R.blurLimit.toFixed(1) + " px (max |w| " + wmax.toFixed(3) + " rad/s)", ok: blur <= R.blurLimit },
+      { n: "Steady gate implies blur bound", d: "steady |w| " + R.steady.toFixed(2) + " gives " + steadyBlur.toFixed(2) + " px vs " + R.blurLimit.toFixed(1) + " px", ok: steadyBlur <= R.blurLimit },
+      { n: "Exposure fits frame period", d: R.expMs.toFixed(1) + " ms vs " + period.toFixed(1) + " ms at " + R.fps + " fps", ok: R.expMs <= period }
+    ];
+    var pass = 0, h = "";
+    inv.forEach(function (i) { if (i.ok) { pass++; } h += chk(i.n, i.ok ? "ok" : "bad", i.ok ? "HOLDS" : "VIOLATED", i.d); });
+    $("invariants").innerHTML = h;
+    var ib = $("inv-badge"); ib.className = "badge mono " + (pass === inv.length ? "badge-emerald" : "badge-coral"); setText(ib, pass + "/" + inv.length + " HOLD");
+    setText($("manifest"), JSON.stringify(profile(), null, 2));
+  }
+  $("btn-copy-json").onclick = function () { copyText(JSON.stringify(profile(), null, 2)); };
+  $("btn-load-probe").onclick = function () {
+    var d = S.device, got = [];
+    if (d && d.cameras) {
+      var ks = Object.keys(d.cameras), K = ks.length ? d.cameras[ks[0]].intrinsic_calibration : null;
+      if (Array.isArray(K) && num(K[0]) !== null && K[0] > 0) { S.rig.fpx = clamp(Math.round(K[0]), 300, 3500); got.push("f"); }
+    }
+    var ctl = S.scan && S.scan.session && S.scan.session.controls;
+    if (ctl && num(ctl.exposure_ns) !== null && ctl.exposure_ns > 0) { S.rig.expMs = clamp(Math.round(ctl.exposure_ns / 5e5) / 2, 0.5, 40); got.push("exposure"); }
+    renderCalib();
+    toast(got.length ? "Loaded " + got.join(" + ") + " from last report" : "Nothing usable in the last report");
+  };
+
+  /* ---------- DEMO simulation (only when window.Android is absent) ---------- */
+  var demoSim = { phase: "idle", t0: 0, dur: 0, blurry: 0, timer: null, ph: 0 };
+  function demoTick() {
+    var now = Date.now(), el = now - demoSim.t0, p = demoSim.phase, w = 0.02 + Math.random() * 0.01, blur = 0.2, rec = null, dm = null;
+    demoSim.ph += 0.2;
+    if (p === "opening camera" && el > 700) { p = demoSim.phase = "converging AE/AF/AWB"; demoSim.t0 = now; }
+    else if (p === "converging AE/AF/AWB") { w = 0.12 - Math.min(0.1, el / 9000); if (el > 1000) { p = demoSim.phase = "hold still"; demoSim.t0 = now; } }
+    else if (p === "hold still") { w = Math.max(0.03, 0.14 - el / 8000 * 0.14 / 1.0 * 4); if (el > 1500) { p = demoSim.phase = "recording"; demoSim.t0 = now; } }
+    else if (p === "recording") {
+      rec = Math.min(el, demoSim.dur); dm = demoSim.dur;
+      w = 0.25 + 0.2 * Math.sin(demoSim.ph) + Math.random() * 0.05;
+      blur = 0.6 + 1.4 * Math.max(0, Math.sin(demoSim.ph * 0.7)) + Math.random() * 0.2;
+      if (blur > 1.5) { demoSim.blurry += 1; }
+      if (el >= demoSim.dur) { p = demoSim.phase = "finishing"; demoSim.t0 = now; }
+    } else if (p === "finishing" && el > 600) {
+      p = demoSim.phase = "idle";
+      var fr = Math.round(demoSim.dur / 1000 * 30);
+      window.scan3d.onReport(demoReport("scan", fr));
+    }
+    if (p === "recording" || p === "finishing") { dm = demoSim.dur; if (rec === null) { rec = demoSim.dur; } }
+    window.scan3d.onTelemetry({
+      phase: p, gyro_hz: 200, w_rad_s: w, exposure_ms: 8.3, iso: 400, blur_px: (p === "recording" ? blur : 0.2),
+      blur_limit_px: 1.5, blurry_frames: demoSim.blurry, preview: true, recording_ms: rec, duration_ms: dm, steady_threshold_rad_s: 0.05
+    });
+  }
+  function demoStart(ms) {
+    if (demoSim.phase !== "idle") { return; }
+    demoSim.phase = "opening camera"; demoSim.t0 = Date.now(); demoSim.dur = ms; demoSim.blurry = 0;
+  }
+  function demoDevice() {
+    return {
+      manufacturer: "DEMO", model: "Simulated phone", sdk_int: 30,
+      cameras: {
+        "0": { facing: "BACK", timestamp_source: "REALTIME", hardware_level: "FULL", intrinsic_calibration: [1432.1, 1431.7, 960.2, 540.9, 0],
+          lens_distortion: null, capabilities: ["BACKWARD_COMPATIBLE", "MANUAL_SENSOR", "MANUAL_POST_PROCESSING", "READ_SENSOR_SETTINGS", "BURST_CAPTURE"] },
+        "1": { facing: "FRONT", timestamp_source: "UNKNOWN", hardware_level: "LIMITED", intrinsic_calibration: null,
+          lens_distortion: null, capabilities: ["BACKWARD_COMPATIBLE"] }
+      },
+      sensors: [{ name: "DEMO Gyroscope", type: "gyroscope", max_rate_hz: 400 }, { name: "DEMO Accelerometer", type: "accelerometer", max_rate_hz: 400 }, "DEMO Magnetometer"]
+    };
+  }
+  function demoReport(action, frames) {
+    var r = {
+      status: "ok", action: action, run_id: "DEMO-0001", demo: true, errors: [],
+      frames: frames, dropped_frames: 1, blurry_frames: demoSim.blurry,
+      steady: { passed: true, waited_ms: 1500, gyro: 0.031 },
+      session: { controls: { ae_lock: true, af_lock: true, awb_lock: false, ois: "OFF", noise_reduction: "OFF", edge: "OFF", exposure_ns: 8300000, iso: 400 },
+        width: 1920, height: 1080, thermal_status: 1 },
+      device: demoDevice(), mcap: "/sdcard/Android/data/demo/files/scan_DEMO-0001.mcap"
+    };
+    if (action === "device_report") { delete r.session; delete r.mcap; delete r.frames; delete r.dropped_frames; delete r.blurry_frames; delete r.steady; r.action = "device_report"; }
+    return r;
+  }
+  function demoDeviceReport() { window.scan3d.onReport(demoReport("device_report", 0)); }
+
+  /* ---------- public API for the Java side ---------- */
+  window.scan3d = {
+    onTelemetry: function (obj) {
+      try {
+        var t = parseReport(obj); if (!t) { return; }
+        renderTelemetry(t);
+      } catch (e) { if (window.console) { console.error("onTelemetry", e); } }
+    },
+    onReport: function (obj) {
+      try { onReport(obj); } catch (e) { if (window.console) { console.error("onReport", e); } }
+    }
+  };
+
+  /* ---------- init ---------- */
+  (function init() {
+    var th = store("theme"); if (th === "dark" || th === "daylight") { applyTheme(th); }
+    var hd = store("hand"); applyHand((hd === "left") ? "left" : "right");
+    var du = Number(store("dur")); if (du === 5 || du === 10 || du === 20 || du === 30) { S.durS = du; }
+    SL.forEach(function (s) { var v = parseFloat(store("rig." + s.k)); if (isFinite(v) && v >= s.min && v <= s.max) { S.rig[s.k] = v; } });
+    buildSliders(); setDuration(S.durS);
+    var lr = bridge.lastReport(); if (lr) { ingestReport(parseReport(lr)); }
+    renderInspect(); renderRecon(); renderCalib();
+    if (demo) { setInterval(demoTick, 200); }
+  })();
+})();
+</script>
+</body>
+</html>
